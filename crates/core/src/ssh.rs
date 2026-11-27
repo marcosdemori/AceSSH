@@ -1,8 +1,7 @@
 //! Sessao SSH interativa (shell com pty) sobre russh.
 
 use std::future::Future;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,6 +14,7 @@ use russh::keys::agent::AgentIdentity;
 use russh::keys::{load_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Disconnect};
 
+use crate::store::Store;
 use crate::{Auth, HostConfig};
 
 #[derive(Debug)]
@@ -107,12 +107,12 @@ impl std::fmt::Debug for HostKeyAsk {
 pub enum HostKeyPolicy {
     /// Rejeita sempre.
     RejectAll,
-    /// Confia no primeiro uso (TOFU): salva a impressao digital em `store`
+    /// Confia no primeiro uso (TOFU): salva a impressao digital no banco
     /// e rejeita se ela mudar depois.
-    Tofu { store: PathBuf },
+    Tofu { store: Arc<Store> },
     /// Servidor novo: pergunta ao usuario (mostrando a impressao digital) e so
     /// salva se ele aceitar. Servidor conhecido com chave diferente: rejeita.
-    Confirm { store: PathBuf, ask: HostKeyAsk },
+    Confirm { store: Arc<Store>, ask: HostKeyAsk },
     /// Aceita qualquer chave. INSEGURO: so para testes locais.
     InsecureAcceptAny,
 }
@@ -125,29 +125,12 @@ struct Client {
     outcome: Arc<Mutex<Option<String>>>,
 }
 
-/// Impressao digital ja registrada para `id`, se houver.
-fn known_fingerprint(store: &Path, id: &str) -> Option<String> {
-    let existing = std::fs::read_to_string(store).unwrap_or_default();
-    existing.lines().find_map(|line| {
-        let (h, fp) = line.split_once(' ')?;
-        (h == id).then(|| fp.to_string())
-    })
-}
-
-fn remember(store: &Path, id: &str, fingerprint: &str) -> std::io::Result<()> {
-    if let Some(dir) = store.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(store)?;
-    writeln!(f, "{id} {fingerprint}")
-}
-
 /// Confere/registra a impressao digital. `Ok(true)` = confiavel.
-fn tofu_check(store: &Path, id: &str, fingerprint: &str) -> std::io::Result<bool> {
-    match known_fingerprint(store, id) {
+fn tofu_check(store: &Store, id: &str, fingerprint: &str) -> std::result::Result<bool, String> {
+    match store.known_fingerprint(id)? {
         Some(fp) => Ok(fp == fingerprint),
         None => {
-            remember(store, id, fingerprint)?;
+            store.remember_fingerprint(id, fingerprint)?;
             Ok(true)
         }
     }
@@ -177,16 +160,23 @@ impl client::Handler for Client {
                     .fingerprint(HashAlg::Sha256)
                     .to_string();
                 let set = |msg: String| *self.outcome.lock().unwrap() = Some(msg);
-                if let Some(known) = known_fingerprint(store, &self.id) {
+                // Erro ao ler o banco: por seguranca, rejeita.
+                let known = match store.known_fingerprint(&self.id) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        set(format!("Não foi possível ler as impressões digitais salvas: {e}"));
+                        return Ok(false);
+                    }
+                };
+                if let Some(known) = known {
                     if known == fp {
                         return Ok(true);
                     }
                     set(format!(
                         "A chave do servidor {id} MUDOU (esperada {known}, recebida {fp}). \
                          Pode ser um ataque ou o servidor foi reinstalado. Se a mudança for \
-                         esperada, remova a linha de {id} em {path}.",
-                        id = self.id,
-                        path = store.display()
+                         esperada, esqueça a chave antiga em Exibir → Servidores conhecidos.",
+                        id = self.id
                     ));
                     return Ok(false);
                 }
@@ -198,8 +188,8 @@ impl client::Handler for Client {
                     ));
                     return Ok(false);
                 }
-                // Erro de E/S ao gravar: por seguranca, rejeita.
-                Ok(remember(store, &self.id, &fp).is_ok())
+                // Erro ao gravar: por seguranca, rejeita.
+                Ok(store.remember_fingerprint(&self.id, &fp).is_ok())
             }
         }
     }
@@ -572,18 +562,20 @@ impl ShellWriter {
 #[cfg(test)]
 mod tests {
     use super::tofu_check;
+    use crate::store::Store;
 
     #[test]
     fn tofu_confia_no_primeiro_uso_e_rejeita_mudanca() {
         let dir = std::env::temp_dir().join(format!("acessh-tofu-{}", std::process::id()));
-        let store = dir.join("known_hosts");
         let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir).unwrap();
 
         assert!(tofu_check(&store, "srv:22", "SHA256:aaa").unwrap()); // primeiro uso
         assert!(tofu_check(&store, "srv:22", "SHA256:aaa").unwrap()); // igual
         assert!(!tofu_check(&store, "srv:22", "SHA256:bbb").unwrap()); // mudou
         assert!(tofu_check(&store, "outro:22", "SHA256:bbb").unwrap()); // outro host
 
+        drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

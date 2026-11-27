@@ -24,11 +24,18 @@ function decodeB64(str) {
 // Terminais locais usam comandos "local_*"; sessoes SSH, "ssh_*".
 const sendTo = (t, bytes) => invoke(t.local ? "local_write" : "ssh_write", { id: t.id, data: bytes });
 
-// Tamanho da fonte do terminal (lembrado entre execucoes).
-const GROUPS_KEY = "acessh.groups.collapsed";
-let collapsedGroups = new Set();
-try { collapsedGroups = new Set(JSON.parse(localStorage.getItem(GROUPS_KEY) || "[]")); } catch { /* sem storage */ }
-const THEME_KEY = "acessh.theme";
+// Preferencias da interface: ficam no banco SQLite (comandos prefs_get / pref_set).
+// `prefs` e um cache carregado na partida (boot); gravar e "dispara e esquece".
+let prefs = {};
+const getPref = (k, def) => (Object.prototype.hasOwnProperty.call(prefs, k) ? prefs[k] : def);
+function setPref(k, v) {
+  const value = v === null || v === undefined ? null : String(v);
+  if (value === null) delete prefs[k]; else prefs[k] = value;
+  invoke("pref_set", { key: k, value }).catch((e) => statusNote(`Preferência não salva: ${e}`));
+}
+const parseList = (text) => { try { const v = JSON.parse(text || "[]"); return Array.isArray(v) ? v : []; } catch { return []; } };
+
+let collapsedGroups = new Set(); // grupos recolhidos na barra lateral
 const THEMES = {
   padrao: { label: "Escuro (padrão)", theme: { background: "#0f172a" } },
   claro: { label: "Claro", theme: { background: "#fafafa", foreground: "#1f2937", cursor: "#1f2937", selectionBackground: "#bfdbfe" } },
@@ -37,20 +44,18 @@ const THEMES = {
   gruvbox: { label: "Gruvbox", theme: { background: "#282828", foreground: "#ebdbb2", cursor: "#ebdbb2", selectionBackground: "#504945" } },
 };
 let themeName = "padrao";
-try { themeName = localStorage.getItem(THEME_KEY) || "padrao"; } catch { /* sem storage */ }
-if (!THEMES[themeName]) themeName = "padrao";
 const currentTheme = () => THEMES[themeName].theme;
-const FONT_KEY = "acessh.font";
-let termFont = 14;
-try { termFont = Number(localStorage.getItem(FONT_KEY)) || 14; } catch { /* sem storage */ }
+let termFont = 14; // tamanho da fonte do terminal
 
 let hosts = [];
 let selected = null;
+let homeReady = false; // a tela inicial so desenha depois de tudo declarado
 
 function msg(text, isErr = false) {
   const m = $("msg");
   m.textContent = text;
   m.className = isErr ? "err" : "";
+  if (homeReady && !formOpen) homeNote(text, isErr);
 }
 
 
@@ -129,7 +134,7 @@ function renderList() {
     li.title = `${h.name} — duplo clique para conectar`;
     if (h.name === selected) li.className = "active";
     li.addEventListener("click", () => selectHost(h));
-    li.addEventListener("dblclick", () => { selectHost(h); form.requestSubmit(); });
+    li.addEventListener("dblclick", () => connectHost(h));
     ul.appendChild(li);
   };
 
@@ -161,7 +166,7 @@ function renderList() {
     head.append(arrow, label, count);
     head.addEventListener("click", () => {
       if (collapsedGroups.has(g)) collapsedGroups.delete(g); else collapsedGroups.add(g);
-      try { localStorage.setItem(GROUPS_KEY, JSON.stringify([...collapsedGroups])); } catch { /* sem storage */ }
+      setPref("groups.collapsed", JSON.stringify([...collapsedGroups]));
       renderList();
     });
     ul.appendChild(head);
@@ -169,6 +174,7 @@ function renderList() {
   }
   renderGroupOptions();
   renderJumpOptions();
+  renderHome();
 }
 
 function renderJumpOptions() {
@@ -214,13 +220,16 @@ function selectHost(h) {
   $("jump").value = h.jump || "";
   $("remember").checked = false;
   $("password").placeholder = PW_PLACEHOLDER;
-  vaultGet(h).then((pw) => { // senha ja guardada no cofre?
+  setFormOpen(true, `Editar: ${h.name}`);
+  msg("");
+  renderHome();
+  if (activeTab) activate(null); // mostra o formulario para conectar em nova aba
+  return vaultGet(h).then((pw) => { // senha ja guardada no cofre?
     if (pw && selected === h.name) {
       $("remember").checked = true;
       $("password").placeholder = "Senha salva no cofre (deixe vazio para usá-la)";
     }
   });
-  if (activeTab) activate(null); // mostra o formulario para conectar em nova aba
 }
 
 function currentHost() {
@@ -239,6 +248,7 @@ async function loadHosts() {
   try {
     hosts = await invoke("list_hosts");
     renderList();
+    if (!hosts.length) setFormOpen(true, "Nova conexão");
   } catch (e) { msg(String(e), true); }
 }
 
@@ -247,6 +257,7 @@ function newConnection() {
   selected = null;
   form.reset();
   $("port").value = 22;
+  setFormOpen(true, "Nova conexão");
   msg("");
   renderList();
   activate(null);
@@ -270,6 +281,7 @@ $("delete").addEventListener("click", async () => {
   try {
     const gone = hosts.find((h) => h.name === selected);
     hosts = await invoke("delete_host", { name: selected });
+    favorites.delete(selected); // o banco tambem remove o favorito
     if (gone) vaultDelete(gone);
     selected = null;
     renderList();
@@ -427,6 +439,7 @@ function cancelJob(tab, job) {
 }
 
 function renderQueue(tab) {
+  if (homeReady && !activeTab) { renderStats(); renderLive(); }
   const box = tab.fp.queue;
   box.replaceChildren();
   box.style.display = tab.queue.length ? "block" : "none";
@@ -813,7 +826,7 @@ function activate(tab) {
     t.el.classList.toggle("left", !!splitTab && t === tab);
     t.el.classList.toggle("right", !!splitTab && t === splitTab);
   }
-  $("home").style.display = tab ? "none" : "grid";
+  $("home").style.display = tab ? "none" : ""; // o CSS escolhe grid ou coluna conforme a largura
   renderTabs();
   if (tab) {
     tab.fit.fit();
@@ -1001,7 +1014,7 @@ function updateStatus() {
   const dot = document.createElement("span");
   dot.className = "dot" + (live ? " on" : "");
   left.append(dot, live ? `${live} sessão(ões) ativa(s)` : "Pronto");
-  if (typeof renderHome === "function" && !activeTab) renderHome();
+  if (!activeTab) renderHome();
   $("st-right").textContent =
     (broadcast ? "\u26A0 BROADCAST ATIVO · " : "") +
     (activeTab ? `${activeTab.title} · ` : "") + `AceSSH${appVersion ? ` v${appVersion}` : ""}`;
@@ -1425,7 +1438,7 @@ async function toggleBroadcast() {
 
 function setTheme(name) {
   themeName = name;
-  try { localStorage.setItem(THEME_KEY, name); } catch { /* sem storage */ }
+  setPref("theme", name);
   for (const t of tabs) t.term.options.theme = currentTheme();
 }
 
@@ -1445,6 +1458,45 @@ async function exportHosts() {
       URL.revokeObjectURL(a.href);
     }
   } catch (e) { msg(String(e), true); }
+}
+
+// Impressoes digitais aceitas. "Esquecer" faz a proxima conexao perguntar de novo
+// (necessario quando o servidor foi reinstalado e a chave mudou de verdade).
+function showKnownHosts() {
+  infoDialog((box) => {
+    box.classList.add("modal-wide");
+    const h = document.createElement("h3");
+    h.textContent = "Servidores conhecidos";
+    const hint = document.createElement("p");
+    hint.textContent = "Impressões digitais (SHA256) que você confirmou. Só esqueça uma chave se tiver certeza de que o servidor mudou de chave legitimamente.";
+    const list = document.createElement("div");
+    const draw = (items) => {
+      list.replaceChildren();
+      if (!items.length) {
+        const p = document.createElement("p");
+        p.textContent = "Nenhum servidor conhecido ainda.";
+        list.appendChild(p);
+      }
+      for (const k of items) {
+        const row = document.createElement("div");
+        row.className = "tun-row";
+        const span = document.createElement("span");
+        span.textContent = `${k.id}  ${k.fingerprint}`;
+        span.title = k.added_at ? `Aceita em ${new Date(k.added_at).toLocaleString("pt-BR")}` : "Importada do arquivo antigo";
+        span.style.wordBreak = "break-all";
+        const forget = mkBtn("Esquecer", "A próxima conexão vai pedir confirmação de novo");
+        forget.className = "danger";
+        forget.addEventListener("click", async () => {
+          if (!(await confirmDialog("Esquecer chave", `Esquecer a impressão digital de ${k.id}?\n\nNa próxima conexão o AceSSH vai mostrar a chave e pedir confirmação.`, "Esquecer", true))) return;
+          try { draw(await invoke("known_host_forget", { hostId: k.id })); } catch (e) { statusNote(String(e)); }
+        });
+        row.append(span, forget);
+        list.appendChild(row);
+      }
+    };
+    box.append(h, hint, list);
+    invoke("known_hosts_list").then(draw).catch((e) => { hint.textContent = String(e); });
+  });
 }
 
 function showTunnels() {
@@ -1499,18 +1551,26 @@ function showTunnels() {
   });
 }
 
-// ---------- tela inicial: recentes, resumo, atalhos e dicas ----------
-const RECENT_KEY = "acessh.recent";
-function loadRecent() {
-  try { return JSON.parse(localStorage.getItem(RECENT_KEY) || "[]"); } catch { return []; }
+// ---------- tela inicial (dashboard): servidores, sessoes, recentes, dicas ----------
+// Favoritos e recentes ficam no banco; aqui so um cache para desenhar sem esperar.
+let favorites = new Set();
+let recents = []; // um registro por servidor (ultima conexao), mais recente primeiro
+const RECENT_SHOWN = 8;
+const hostFields = (h) => ({ name: h.name, host: h.host, port: h.port, user: h.user, key_path: h.key_path || null, group: h.group || null, jump: h.jump || null });
+
+async function toggleFavorite(name) {
+  try { favorites = new Set(await invoke("favorite_set", { name, on: !favorites.has(name) })); }
+  catch (e) { statusNote(`Favorito não salvo: ${e}`); }
+  renderHome();
 }
-function addRecent(h) {
-  try {
-    // Guarda so dados do servidor (nunca senhas), os 6 mais recentes.
-    const entry = { name: h.name, host: h.host, port: h.port, user: h.user, key_path: h.key_path, group: h.group, jump: h.jump, ts: Date.now() };
-    const list = [entry, ...loadRecent().filter((r) => r.name !== h.name)].slice(0, 6);
-    localStorage.setItem(RECENT_KEY, JSON.stringify(list));
-  } catch { /* sem storage */ }
+async function addRecent(h) {
+  // Guarda so dados do servidor (nunca senhas).
+  recents = [{ ...hostFields(h), ts: Date.now() }, ...recents.filter((r) => r.name !== h.name)];
+  renderHome();
+  try { recents = await invoke("recent_add", { host: hostFields(h), ts: null }); } catch { /* fica so na memoria */ }
+}
+async function removeRecent(name) {
+  try { recents = await invoke("recent_remove", { name }); } catch (e) { statusNote(String(e)); }
   renderHome();
 }
 
@@ -1521,6 +1581,33 @@ function ago(ts) {
   const hr = Math.floor(m / 60);
   if (hr < 24) return `há ${hr} h`;
   return `há ${Math.floor(hr / 24)} d`;
+}
+
+// Conecta direto a um servidor (cartao, recentes). Espera o cofre responder para usar a senha salva.
+async function connectHost(h) {
+  await selectHost(h);
+  form.requestSubmit();
+}
+
+// Painel do formulario: fechado por padrao quando ha servidores salvos.
+let formOpen = false;
+function setFormOpen(open, title) {
+  formOpen = open;
+  form.hidden = !open;
+  if (title) $("formTitle").textContent = title;
+  if (open) $("homeNote").hidden = true;
+}
+$("formClose").addEventListener("click", () => { selected = null; setFormOpen(false); renderList(); });
+$("homeNew").addEventListener("click", newConnection);
+
+let noteTimer = null;
+function homeNote(text, isErr) {
+  const n = $("homeNote");
+  clearTimeout(noteTimer);
+  n.textContent = text;
+  n.className = "home-note" + (isErr ? " err" : "");
+  n.hidden = !text;
+  if (text && !isErr) noteTimer = setTimeout(() => { n.hidden = true; }, 8000);
 }
 
 const TIPS = [
@@ -1534,87 +1621,208 @@ const TIPS = [
   "Exporte sua lista em Arquivo → Exportar servidores para levar a outra máquina (sem senhas).",
   "O botão direito no terminal copia a seleção ou, sem seleção, cola.",
   "Se a conexão cair, o AceSSH reconecta sozinho; desligue em Exibir se preferir.",
+  "Clique na estrela de um servidor para fixá-lo no topo da tela inicial.",
 ];
 let tipIndex = Math.floor(Math.random() * TIPS.length);
 
-function renderHome() {
-  // Recentes
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text; // sempre textContent: nomes vem de arquivo importado
+  return e;
+}
+function avatarFor(name, live) {
+  const av = el("span", "avatar", (name.trim()[0] || "?").toUpperCase());
+  if (live) { const d = el("span", "dot"); d.title = "Sessão aberta"; av.appendChild(d); }
+  return av;
+}
+const liveNames = () => new Set(tabs.filter((t) => !t.local && !t.closed && t.host).map((t) => t.host.name));
+const pl = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+
+function renderStats() {
+  const box = $("stats");
+  box.replaceChildren();
+  const ssh = tabs.filter((t) => !t.local && !t.closed).length;
+  const local = tabs.filter((t) => t.local && !t.closed).length;
+  const jobs = tabs.flatMap((t) => t.queue);
+  const running = jobs.filter((j) => j.state === "running" || j.state === "queued");
+  const failed = jobs.filter((j) => j.state === "error").length;
+  const groups = new Set(hosts.map((h) => (h.group || "").trim()).filter(Boolean)).size;
+  const cur = jobs.find((j) => j.state === "running");
+  const tiles = [
+    ["Servidores salvos", hosts.length, `${pl(groups, "grupo", "grupos")} · ${pl(hosts.filter((h) => favorites.has(h.name)).length, "favorito", "favoritos")}`, false],
+    ["Sessões abertas", ssh, (local ? `${pl(local, "terminal local", "terminais locais")} · ` : "") + `reconexão ${autoReconnect ? "ligada" : "desligada"}`, ssh > 0],
+    ["Transferências", running.length,
+      cur ? `${cur.name}${cur.total ? ` · ${Math.floor((cur.done / cur.total) * 100)}%` : ""}` : failed ? pl(failed, "com erro", "com erro") : "nenhuma em andamento", running.length > 0],
+    ["Snippets", snippets.length, "comandos salvos", false],
+  ];
+  for (const [k, v, s, on] of tiles) {
+    const t = el("div", "stat" + (on ? " on" : ""));
+    t.append(el("div", "k", k), el("div", "v", String(v)), el("div", "s", s));
+    t.title = s;
+    box.appendChild(t);
+  }
+}
+
+function serverCard(h, live, last) {
+  const card = el("div", "srv" + (h.name === selected && formOpen ? " sel" : ""));
+  const info = el("div", "li-info");
+  info.append(el("div", "li-name", h.name), el("small", "", `${h.user}@${h.host}:${h.port}`));
+  const fav = favorites.has(h.name);
+  const star = el("button", "star" + (fav ? " on" : ""), fav ? "★" : "☆");
+  star.type = "button";
+  star.title = fav ? "Remover dos favoritos" : "Fixar nos favoritos";
+  star.addEventListener("click", (e) => { e.stopPropagation(); toggleFavorite(h.name); });
+  const meta = el("div", "meta");
+  if (live) meta.appendChild(el("span", "badge live", "conectado"));
+  if (h.jump) meta.appendChild(el("span", "badge", `via ${h.jump}`));
+  if (h.key_path) { const b = el("span", "badge", "chave"); b.title = h.key_path; meta.appendChild(b); }
+  if (last) meta.appendChild(el("span", "when", ago(last)));
+  const go = el("button", "go primary", "Conectar");
+  go.type = "button";
+  go.addEventListener("click", (e) => { e.stopPropagation(); connectHost(h); });
+  meta.appendChild(go);
+  card.append(avatarFor(h.name, live), info, star, meta);
+  card.title = `${h.name} — clique para editar, duplo clique para conectar`;
+  card.addEventListener("click", () => selectHost(h));
+  card.addEventListener("dblclick", () => connectHost(h));
+  return card;
+}
+
+function renderServers() {
+  const grid = $("srvGrid");
+  grid.replaceChildren();
+  if (!hosts.length) {
+    const box = el("div", "empty-state");
+    const steps = el("ol", "steps");
+    for (const s of ["Clique em Nova conexão e preencha servidor e usuário, ou importe sua lista (MobaXterm, ~/.ssh/config ou backup).",
+      "Use uma chave privada, a senha ou o ssh-agent.",
+      "Confirme a impressão digital na primeira conexão."]) steps.appendChild(el("li", "", s));
+    const quick = el("div", "quick");
+    const nb = el("button", "primary", "+ Nova conexão");
+    nb.type = "button";
+    nb.addEventListener("click", newConnection);
+    const ib = el("button", "", "Importar servidores");
+    ib.type = "button";
+    ib.addEventListener("click", () => $("file").click());
+    quick.append(nb, ib);
+    box.append(el("h3", "", "Nenhum servidor salvo ainda"), steps, quick);
+    grid.appendChild(box);
+    return;
+  }
+  const q = $("homeSearch").value.trim().toLowerCase();
+  const shown = hosts.filter((h) => !q || `${h.name} ${h.host} ${h.user} ${h.group || ""}`.toLowerCase().includes(q));
+  if (!shown.length) {
+    grid.appendChild(el("div", "empty-state", `Nenhum servidor encontrado para "${$("homeSearch").value.trim()}".`));
+    return;
+  }
+  const live = liveNames();
+  const last = Object.fromEntries(recents.map((r) => [r.name, r.ts]));
+  const sections = [];
+  const favs = shown.filter((h) => favorites.has(h.name));
+  if (favs.length) sections.push(["★ Favoritos", favs]);
+  const byGroup = new Map();
+  for (const h of shown) {
+    if (favorites.has(h.name)) continue;
+    const g = (h.group || "").trim();
+    if (!byGroup.has(g)) byGroup.set(g, []);
+    byGroup.get(g).push(h);
+  }
+  const names = [...byGroup.keys()].sort((x, y) =>
+    x === "" ? 1 : y === "" ? -1 : x.localeCompare(y, "pt-BR", { sensitivity: "base" }));
+  for (const g of names) sections.push([g || (names.length === 1 && !favs.length ? "Todos" : "Sem grupo"), byGroup.get(g)]);
+  for (const [title, items] of sections) {
+    const sec = el("div", "srv-group");
+    const h4 = el("h4", "", title);
+    h4.appendChild(el("span", "n", String(items.length)));
+    const cards = el("div", "srv-cards");
+    items.sort((a, b) => (live.has(b.name) - live.has(a.name)) || (last[b.name] || 0) - (last[a.name] || 0) || a.name.localeCompare(b.name, "pt-BR"));
+    for (const h of items) cards.appendChild(serverCard(h, live.has(h.name), last[h.name]));
+    sec.append(h4, cards);
+    grid.appendChild(sec);
+  }
+}
+
+function renderLive() {
+  const open = tabs.filter((t) => t.id !== null || t.reconnecting);
+  $("liveCard").hidden = !open.length;
+  const ul = $("live");
+  ul.replaceChildren();
+  for (const t of open) {
+    const li = el("li");
+    const st = el("span", "state" + (t.reconnecting ? " wait" : t.closed ? " off" : ""));
+    st.title = t.reconnecting ? "Reconectando" : t.closed ? "Encerrada" : "Conectada";
+    const info = el("div", "li-info");
+    const busy = t.queue.filter((j) => j.state === "running" || j.state === "queued").length;
+    const sub = t.local ? "terminal local" : `${t.host.user}@${t.host.host}:${t.host.port}`;
+    info.append(el("div", "li-name", t.title), el("small", "", sub + (busy ? ` · ${pl(busy, "transferência", "transferências")}` : "")));
+    li.append(st, info);
+    li.title = "Abrir a aba";
+    li.addEventListener("click", () => activate(t));
+    ul.appendChild(li);
+  }
+}
+
+function renderRecent() {
   const ul = $("recent");
   ul.replaceChildren();
-  const recent = loadRecent();
+  const recent = recents.slice(0, RECENT_SHOWN);
+  $("clearRecent").hidden = !recent.length;
   if (!recent.length) {
-    const li = document.createElement("li");
-    li.className = "empty";
-    li.textContent = "Nenhuma conexão ainda. Suas últimas sessões aparecem aqui.";
-    ul.appendChild(li);
+    ul.appendChild(el("li", "empty", "Nenhuma conexão ainda. Suas últimas sessões aparecem aqui."));
+    return;
   }
+  const live = liveNames();
   for (const r of recent) {
-    const li = document.createElement("li");
-    const av = document.createElement("span");
-    av.className = "avatar";
-    av.textContent = (r.name.trim()[0] || "?").toUpperCase();
-    const info = document.createElement("div");
-    info.className = "li-info";
-    const name = document.createElement("div");
-    name.className = "li-name";
-    name.textContent = r.name;
-    const small = document.createElement("small");
-    small.textContent = `${r.user}@${r.host}:${r.port}`;
-    info.append(name, small);
-    const when = document.createElement("span");
-    when.className = "when";
-    when.textContent = ago(r.ts);
-    li.append(av, info, when);
-    li.title = "Clique para preencher; duplo clique para conectar";
-    const fill = () => {
+    const li = el("li");
+    const info = el("div", "li-info");
+    info.append(el("div", "li-name", r.name),
+      el("small", "", `${r.user}@${r.host}:${r.port}` + (r.jump ? ` · via ${r.jump}` : "")));
+    const rm = el("button", "rm", "×");
+    rm.type = "button";
+    rm.title = "Remover dos recentes";
+    rm.addEventListener("click", (e) => { e.stopPropagation(); removeRecent(r.name); });
+    li.append(avatarFor(r.name, live.has(r.name)), info, el("span", "when", ago(r.ts)), rm);
+    li.title = "Clique para conectar";
+    li.addEventListener("click", () => {
       const saved = hosts.find((h) => h.name === r.name);
-      selectHost(saved || { ...r, key_path: r.key_path || null });
-      $("password").focus();
-    };
-    li.addEventListener("click", fill);
-    li.addEventListener("dblclick", () => { fill(); form.requestSubmit(); });
+      connectHost(saved || { ...r, key_path: r.key_path || null });
+    });
     ul.appendChild(li);
   }
+}
 
-  // Resumo
-  const sum = $("summary");
-  sum.replaceChildren();
-  const live = tabs.filter((t) => !t.closed).length;
-  const rows = [
-    ["Servidores salvos", hosts.length],
-    ["Snippets", snippets.length],
-    ["Sessões ativas", live],
-    ["Tema do terminal", THEMES[themeName].label],
-    ["Reconexão automática", autoReconnect ? "ligada" : "desligada"],
-    ["Versão", appVersion ? `v${appVersion}` : "—"],
-  ];
-  for (const [k, v] of rows) {
-    const dt = document.createElement("dt");
-    dt.textContent = k;
-    const dd = document.createElement("dd");
-    dd.textContent = String(v);
-    sum.append(dt, dd);
-  }
-
-  // Atalhos
+function renderHome() {
+  if (!homeReady) return;
+  $("heroSub").textContent = `${appVersion ? `v${appVersion} · ` : ""}Acesso a servidores por terminal e SFTP`;
+  renderStats();
+  renderServers();
+  renderLive();
+  renderRecent();
   const keys = $("homeKeys");
   keys.replaceChildren();
-  for (const [k, d] of SHORTCUTS.slice(0, 4)) {
-    const kbd = document.createElement("kbd");
-    kbd.textContent = k;
-    const span = document.createElement("span");
-    span.textContent = d;
-    keys.append(kbd, span);
-  }
+  for (const [k, d] of SHORTCUTS.slice(0, 4)) keys.append(el("kbd", "", k), el("span", "", d));
   $("tip").textContent = TIPS[tipIndex];
 }
+$("homeSearch").addEventListener("input", renderServers);
+$("homeSearch").addEventListener("keydown", (e) => { // Enter conecta se sobrar um servidor so
+  if (e.key !== "Enter") return;
+  const q = e.target.value.trim().toLowerCase();
+  const m = hosts.filter((h) => `${h.name} ${h.host} ${h.user} ${h.group || ""}`.toLowerCase().includes(q));
+  if (q && m.length === 1) connectHost(m[0]);
+});
+$("clearRecent").addEventListener("click", async () => {
+  if (!(await confirmDialog("Limpar recentes", "Remover todas as conexões recentes da tela inicial? Os servidores salvos não são afetados.", "Limpar"))) return;
+  try { await invoke("recents_clear"); recents = []; } catch (e) { statusNote(String(e)); }
+  renderHome();
+});
 $("nextTip").addEventListener("click", () => { tipIndex = (tipIndex + 1) % TIPS.length; $("tip").textContent = TIPS[tipIndex]; });
 $("homeImport").addEventListener("click", () => $("file").click());
 if (isTauri) $("homeLocal").addEventListener("click", () => openLocal("powershell", "PowerShell"));
 else $("homeLocal").style.display = "none"; // terminal local so no desktop
 setInterval(() => { // troca a dica e atualiza "ha X min" enquanto a tela inicial esta visivel
   if (!activeTab) { tipIndex = (tipIndex + 1) % TIPS.length; renderHome(); }
-}, 15000);
+}, 30000);
 
 // ---------- menu e atalhos ----------
 // Em janelas estreitas a barra lateral comeca recolhida (o menu Exibir a abre).
@@ -1630,7 +1838,7 @@ function toggleSidebar() { document.body.classList.toggle("no-sidebar"); request
 function toggleActiveFiles() { if (activeTab && !activeTab.closed && !activeTab.local) toggleFiles(activeTab); }
 function zoomTerm(delta) {
   termFont = delta === 0 ? 14 : Math.min(28, Math.max(9, termFont + delta));
-  try { localStorage.setItem(FONT_KEY, String(termFont)); } catch { /* sem storage */ }
+  setPref("font", termFont);
   for (const t of tabs) t.term.options.fontSize = termFont;
   if (activeTab) activeTab.fit.fit();
 }
@@ -1668,6 +1876,7 @@ const MENUS = [
     { label: "Dividir a tela (duas sessões)", run: toggleSplit },
     { label: "Enviar para todas as abas (broadcast)", run: toggleBroadcast },
     { label: "Ligar/desligar reconexão automática", run: toggleAutoReconnect },
+    { label: "Servidores conhecidos…", run: showKnownHosts },
     ...(isTauri ? [{ label: "Túneis de porta…", run: showTunnels }, { label: "Registrar sessão em arquivo (liga/desliga)", run: toggleLog }] : []),
     "-",
     ...Object.entries(THEMES).map(([key, t]) => ({ label: `Tema: ${t.label}`, run: () => setTheme(key) })),
@@ -1754,13 +1963,9 @@ window.addEventListener("keydown", (e) => {
 invoke("app_info").then((v) => { appVersion = v; updateStatus(); renderHome(); }).catch(() => {});
 
 // ---------- abas persistentes (so a lista de servidores, nunca senhas) ----------
-const TABS_KEY = "acessh.tabs";
-
 function persistTabs() {
-  try {
-    const open = tabs.filter((t) => !t.local && (!t.closed || t.reconnecting)).map((t) => t.host);
-    localStorage.setItem(TABS_KEY, JSON.stringify(open));
-  } catch { /* sem storage */ }
+  const open = tabs.filter((t) => !t.local && (!t.closed || t.reconnecting)).map((t) => t.host);
+  setPref("tabs", JSON.stringify(open));
 }
 
 async function jumpArgs(h) {
@@ -1790,14 +1995,12 @@ async function connectArgs(tab) {
 }
 
 // ---------- reconexao automatica ----------
-const RECONNECT_KEY = "acessh.reconnect";
 let autoReconnect = true;
-try { autoReconnect = localStorage.getItem(RECONNECT_KEY) !== "off"; } catch { /* sem storage */ }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function toggleAutoReconnect() {
   autoReconnect = !autoReconnect;
-  try { localStorage.setItem(RECONNECT_KEY, autoReconnect ? "on" : "off"); } catch { /* sem storage */ }
+  setPref("reconnect", autoReconnect ? "on" : "off");
   statusNote(`Reconexão automática ${autoReconnect ? "ligada" : "desligada"}.`);
 }
 
@@ -1873,13 +2076,13 @@ form.addEventListener("submit", async (ev) => {
     }
     $("password").value = "";
     msg("");
+    if (hosts.some((x) => x.name === h.name)) { selected = null; setFormOpen(false); renderList(); }
   }
 });
 
 // Ao abrir o app, reconecta as abas que estavam abertas e usam chave (sem senha).
 async function restoreTabs() {
-  let saved = [];
-  try { saved = JSON.parse(localStorage.getItem(TABS_KEY) || "[]"); } catch { /* ignora */ }
+  const saved = parseList(getPref("tabs", "[]"));
   const needPassword = [];
   for (const h of saved) {
     if (!h || !h.host || !h.user) continue;
@@ -1891,7 +2094,89 @@ async function restoreTabs() {
   }
 }
 
-loadHosts().then(restoreTabs);
-// Primeira pintura da barra de status e da tela inicial (depois de todas as declaracoes acima).
-updateStatus();
-renderHome();
+// Uma vez so: leva para o banco o que versoes antigas guardavam no localStorage
+// e apaga as chaves de la. Cada chave so e apagada se a gravacao deu certo.
+async function migrateLocalStorage() {
+  let moved = 0; // itens levados para o banco (para o resumo da migracao)
+  let ls = null;
+  try { ls = window.localStorage; } catch { return 0; }
+  if (!ls) return 0;
+  const PREF_KEYS = { "acessh.theme": "theme", "acessh.font": "font", "acessh.groups.collapsed": "groups.collapsed", "acessh.reconnect": "reconnect", "acessh.tabs": "tabs" };
+  for (const [old, key] of Object.entries(PREF_KEYS)) {
+    const v = ls.getItem(old);
+    if (v === null) continue;
+    try {
+      if (!(key in prefs)) { await invoke("pref_set", { key, value: v }); prefs[key] = v; }
+      ls.removeItem(old);
+      moved++;
+    } catch { /* tenta de novo na proxima vez */ }
+  }
+  const favs = ls.getItem("acessh.favorites");
+  if (favs !== null) {
+    try {
+      for (const name of parseList(favs)) if (typeof name === "string") { await invoke("favorite_set", { name, on: true }); moved++; }
+      ls.removeItem("acessh.favorites");
+    } catch { /* tenta de novo */ }
+  }
+  const rec = ls.getItem("acessh.recent");
+  if (rec !== null) {
+    try {
+      for (const r of parseList(rec).reverse()) {
+        if (r && r.name && r.host && r.user) { await invoke("recent_add", { host: hostFields(r), ts: Number(r.ts) || null }); moved++; }
+      }
+      ls.removeItem("acessh.recent");
+    } catch { /* tenta de novo */ }
+  }
+  ls.removeItem("acessh.lastSeen"); // derivado dos recentes agora
+  return moved;
+}
+
+// Resumo da migracao para o SQLite. So aparece quando havia dados antigos (arquivos .json /
+// known_hosts ou localStorage); fica na tela ate o usuario fechar. Problemas (arquivo ilegivel,
+// mantido no disco) voltam a aparecer a cada abertura enquanto o arquivo existir.
+function showMigration(rep, browserItems) {
+  const box = $("migNote");
+  const fileItems = rep ? rep.hosts + rep.snippets + rep.known_hosts : 0;
+  const problems = rep ? rep.problems : [];
+  if (!fileItems && !browserItems && !problems.length) return;
+  box.replaceChildren();
+  const head = el("div", "mig-head", problems.length && !fileItems && !browserItems
+    ? "Alguns dados antigos não puderam ser migrados para o banco"
+    : "Seus dados agora ficam no banco SQLite (acessh.db)");
+  const ok = el("button", "", "Entendi");
+  ok.type = "button";
+  ok.addEventListener("click", () => { box.hidden = true; });
+  head.appendChild(ok);
+  const ul = el("ul");
+  if (rep && rep.hosts) ul.appendChild(el("li", "", pl(rep.hosts, "servidor importado", "servidores importados")));
+  if (rep && rep.snippets) ul.appendChild(el("li", "", pl(rep.snippets, "snippet importado", "snippets importados")));
+  if (rep && rep.known_hosts) ul.appendChild(el("li", "", pl(rep.known_hosts, "impressão digital importada", "impressões digitais importadas")));
+  if (browserItems) ul.appendChild(el("li", "", `${pl(browserItems, "item", "itens")} do navegador (favoritos, recentes e preferências)`));
+  for (const p of problems) ul.appendChild(el("li", "err", p));
+  box.append(head, ul);
+  if (rep && rep.removed.length) {
+    const sm = el("small", "", `Arquivos antigos apagados: ${rep.removed.join(", ")}`);
+    box.appendChild(sm);
+  }
+  box.hidden = false;
+}
+
+// Partida: le o banco (preferencias, favoritos, recentes) antes de desenhar.
+async function boot() {
+  try { prefs = await invoke("prefs_get"); } catch (e) { prefs = {}; statusNote(`Preferências: ${e}`); }
+  const browserItems = await migrateLocalStorage();
+  themeName = THEMES[getPref("theme", "padrao")] ? getPref("theme", "padrao") : "padrao";
+  termFont = Math.min(28, Math.max(9, Number(getPref("font", 14)) || 14));
+  collapsedGroups = new Set(parseList(getPref("groups.collapsed", "[]")));
+  autoReconnect = getPref("reconnect", "on") !== "off";
+  try { favorites = new Set(await invoke("favorites_list")); } catch { /* vazio */ }
+  try { recents = await invoke("recents_list"); } catch { /* vazio */ }
+  homeReady = true;
+  setFormOpen(false);
+  updateStatus();
+  renderHome();
+  try { showMigration(await invoke("migration_report"), browserItems); } catch { showMigration(null, browserItems); }
+  await loadHosts();
+  await restoreTabs();
+}
+boot();

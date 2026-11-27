@@ -58,10 +58,10 @@ struct App {
 
 impl App {
     /// Contexto do usuario `key`, criado na primeira vez (pasta de dados propria).
-    fn ctx(&self, key: &str) -> Arc<Ctx> {
+    fn ctx(&self, key: &str) -> Result<Arc<Ctx>, String> {
         let mut map = self.ctxs.lock().unwrap();
         if let Some(c) = map.get(key) {
-            return c.clone();
+            return Ok(c.clone());
         }
         let dir = if key == "default" {
             self.data.clone()
@@ -75,9 +75,9 @@ impl App {
                 let _ = ev_tx.send(s);
             }
         });
-        let c = Arc::new(Ctx { engine: Engine::new(dir, emit), events });
+        let c = Arc::new(Ctx { engine: Engine::new(dir, emit)?, events });
         map.insert(key.to_string(), c.clone());
-        c
+        Ok(c)
     }
 
     fn new_session(&self, key: &str) -> String {
@@ -115,19 +115,67 @@ struct UserRec {
     hash: String,
 }
 
-fn users_path(data: &std::path::Path) -> PathBuf {
-    data.join("users.json")
+/// Abre `data/server.db` (contas do modo web). Na primeira vez importa o `users.json`
+/// antigo e o apaga. Um `users.json` ilegivel impede o inicio: cair para o modo de
+/// token sem querer abriria o servidor com outra forma de login.
+fn users_db(data: &std::path::Path) -> Result<rusqlite::Connection, String> {
+    let s = |e: rusqlite::Error| e.to_string();
+    let mut conn = rusqlite::Connection::open(data.join("server.db")).map_err(s)?;
+    conn.busy_timeout(Duration::from_secs(5)).map_err(s)?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS users (
+             user TEXT PRIMARY KEY NOT NULL COLLATE NOCASE,
+             hash TEXT NOT NULL
+         );",
+    )
+    .map_err(s)?;
+    let legacy = data.join("users.json");
+    match std::fs::read_to_string(&legacy) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", legacy.display())),
+        Ok(text) => {
+            let list: Vec<UserRec> = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+                .map_err(|e| format!("{} ilegível ({e}); corrija ou remova o arquivo", legacy.display()))?;
+            let tx = conn.transaction().map_err(s)?;
+            for u in &list {
+                tx.execute(
+                    "INSERT INTO users (user, hash) VALUES (?1, ?2)
+                     ON CONFLICT(user) DO UPDATE SET hash = excluded.hash",
+                    rusqlite::params![u.user, u.hash],
+                )
+                .map_err(s)?;
+            }
+            tx.commit().map_err(s)?;
+            std::fs::remove_file(&legacy).map_err(|e| format!("não foi possível apagar {}: {e}", legacy.display()))?;
+            eprintln!("AceSSH: {} conta(s) importada(s) de {}", list.len(), legacy.display());
+        }
+    }
+    Ok(conn)
 }
 
-fn load_users(data: &std::path::Path) -> Vec<UserRec> {
-    std::fs::read_to_string(users_path(data))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+fn load_users(data: &std::path::Path) -> Result<Vec<UserRec>, String> {
+    let conn = users_db(data)?;
+    let mut st = conn.prepare("SELECT user, hash FROM users ORDER BY user").map_err(|e| e.to_string())?;
+    let rows = st
+        .query_map([], |r| Ok(UserRec { user: r.get(0)?, hash: r.get(1)? }))
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
 }
 
-fn save_users(data: &std::path::Path, users: &[UserRec]) -> std::io::Result<()> {
-    std::fs::write(users_path(data), serde_json::to_string_pretty(users).map_err(std::io::Error::other)?)
+/// Cria ou troca a senha de uma conta (nome sem diferenciar maiusculas).
+fn put_user(data: &std::path::Path, u: &UserRec) -> Result<(), String> {
+    let conn = users_db(data)?;
+    conn.execute("DELETE FROM users WHERE user = ?1", [&u.user]).map_err(|e| e.to_string())?;
+    conn.execute("INSERT INTO users (user, hash) VALUES (?1, ?2)", rusqlite::params![u.user, u.hash])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Remove a conta. `Ok(false)` = nao existia.
+fn delete_user(data: &std::path::Path, name: &str) -> Result<bool, String> {
+    let conn = users_db(data)?;
+    let n = conn.execute("DELETE FROM users WHERE user = ?1", [name]).map_err(|e| e.to_string())?;
+    Ok(n > 0)
 }
 
 fn valid_username(n: &str) -> bool {
@@ -180,6 +228,11 @@ struct Args {
     answers: Option<Vec<String>>,
     snippet: Option<Snippet>,
     host: Option<SavedHost>,
+    key: String,
+    host_id: String,
+    value: Option<String>,
+    on: bool,
+    ts: Option<i64>,
     args: Option<ConnectArgs>,
 }
 
@@ -192,7 +245,7 @@ async fn dispatch(app: &App, key: &str, ctx: &Ctx, cmd: &str, raw: Value) -> Res
     let e = &ctx.engine;
     match cmd {
         "app_info" => val(env!("CARGO_PKG_VERSION")),
-        "list_hosts" => val(e.list_hosts()),
+        "list_hosts" => val(e.list_hosts()?),
         "save_host" => val(e.save_host(a.host.ok_or("host ausente")?)?),
         "delete_host" => val(e.delete_host(&a.name)?),
         "import_mobaxterm" => val(e.import_mobaxterm(&a.text)?),
@@ -209,7 +262,18 @@ async fn dispatch(app: &App, key: &str, ctx: &Ctx, cmd: &str, raw: Value) -> Res
             e.answer_kbd(a.prompt_id, a.answers);
             Ok(Value::Null)
         }
-        "list_snippets" => val(e.list_snippets()),
+        "list_snippets" => val(e.list_snippets()?),
+        "known_hosts_list" => val(e.known_hosts()?),
+        "known_host_forget" => val(e.forget_known_host(&a.host_id)?),
+        "favorites_list" => val(e.favorites()?),
+        "favorite_set" => val(e.set_favorite(&a.name, a.on)?),
+        "recents_list" => val(e.recents()?),
+        "recent_add" => val(e.add_recent(&a.host.ok_or("host ausente")?, a.ts)?),
+        "recent_remove" => val(e.remove_recent(&a.name)?),
+        "recents_clear" => val(e.clear_recents()?),
+        "prefs_get" => val(e.prefs()?),
+        "migration_report" => val(e.take_migration()),
+        "pref_set" => val(e.set_pref(&a.key, a.value.as_deref())?),
         "save_snippet" => val(e.save_snippet(a.snippet.ok_or("snippet ausente")?)?),
         "delete_snippet" => val(e.delete_snippet(&a.name)?),
         "ssh_write" => val(e.write(a.id, &a.data).await?),
@@ -244,7 +308,11 @@ async fn ws_route(ws: WebSocketUpgrade, State(app): State<Arc<App>>) -> Response
 
 /// Tenta autenticar uma mensagem de login. Ok((chave do contexto, token de sessao)).
 fn try_login(app: &App, msg: &Value) -> Result<(String, String), &'static str> {
-    let users = load_users(&app.data);
+    // Erro ao ler as contas: recusa (nunca cai para o modo de token).
+    let users = load_users(&app.data).map_err(|e| {
+        eprintln!("AceSSH: contas: {e}");
+        "erro ao ler as contas do servidor"
+    })?;
     if let Some(tok) = msg.get("session").and_then(|v| v.as_str()) {
         let key = app.session_key(tok).ok_or("sessão expirada")?;
         return Ok((key, tok.to_string()));
@@ -302,7 +370,7 @@ async fn ws_session(socket: WebSocket, app: Arc<App>) {
             _ => return,
         };
         if msg.get("hello").is_some() {
-            let needs_user = !load_users(&app.data).is_empty();
+            let needs_user = load_users(&app.data).map(|u| !u.is_empty()).unwrap_or(true);
             let _ = tx
                 .send(Message::Text(json!({ "authRequired": true, "needsUser": needs_user }).to_string().into()))
                 .await;
@@ -322,7 +390,16 @@ async fn ws_session(socket: WebSocket, app: Arc<App>) {
             }
         }
     };
-    let ctx = app.ctx(&key);
+    let ctx = match app.ctx(&key) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("AceSSH: dados de '{key}': {e}");
+            let _ = tx
+                .send(Message::Text(json!({ "authError": true, "reason": "erro ao abrir os dados da conta" }).to_string().into()))
+                .await;
+            return;
+        }
+    };
     let _ = tx
         .send(Message::Text(json!({ "authOk": true, "token": session, "user": key }).to_string().into()))
         .await;
@@ -390,7 +467,10 @@ async fn download(
     }
     let name = safe_filename(remote.rsplit('/').next().unwrap_or("arquivo"));
     let (mut w, r) = tokio::io::duplex(64 * 1024);
-    let eng = app.ctx(&key).engine.clone();
+    let eng = match app.ctx(&key) {
+        Ok(c) => c.engine.clone(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
     tokio::spawn(async move {
         let _ = eng.sftp_download_to(id, &remote, &mut w).await;
     });
@@ -430,7 +510,10 @@ async fn upload(
         .unwrap_or(0);
     let stream = body.into_data_stream().map_err(std::io::Error::other);
     let mut reader = StreamReader::new(stream);
-    let engine = app.ctx(&key).engine.clone();
+    let engine = match app.ctx(&key) {
+        Ok(c) => c.engine.clone(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
     match engine.sftp_upload_from(id, name, &mut reader, total, dir).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, e).into_response(),
@@ -439,7 +522,7 @@ async fn upload(
 
 /// Comandos de administracao: `adduser`, `deluser`, `users`.
 fn admin(cmd: &str, args: &[String], data: &std::path::Path) -> Result<(), String> {
-    let mut users = load_users(data);
+    let users = load_users(data)?;
     match (cmd, args.first()) {
         ("users", _) => {
             if users.is_empty() {
@@ -463,19 +546,14 @@ fn admin(cmd: &str, args: &[String], data: &std::path::Path) -> Result<(), Strin
                 return Err("use uma senha com pelo menos 10 caracteres".into());
             }
             let hash = hash_password(&p1)?;
-            users.retain(|u| !u.user.eq_ignore_ascii_case(name));
-            users.push(UserRec { user: name.clone(), hash });
-            save_users(data, &users).map_err(|e| e.to_string())?;
+            put_user(data, &UserRec { user: name.clone(), hash })?;
             println!("Conta '{name}' salva. Com contas criadas, o login por token deixa de valer.");
             Ok(())
         }
         ("deluser", Some(name)) => {
-            let before = users.len();
-            users.retain(|u| !u.user.eq_ignore_ascii_case(name));
-            if users.len() == before {
+            if !delete_user(data, name)? {
                 return Err(format!("conta '{name}' não existe"));
             }
-            save_users(data, &users).map_err(|e| e.to_string())?;
             println!("Conta '{name}' removida (os dados dela em data/users/{name} não foram apagados).");
             Ok(())
         }
@@ -498,6 +576,12 @@ async fn main() {
             }
         }
     }
+
+    // Abre o banco de contas ja na partida (importa o users.json antigo e falha cedo se houver erro).
+    let users = load_users(&data).unwrap_or_else(|e| {
+        eprintln!("Contas: {e}");
+        std::process::exit(1);
+    });
 
     let bind: SocketAddr = std::env::var("ACESSH_BIND")
         .unwrap_or_else(|_| "127.0.0.1:8080".into())
@@ -537,7 +621,7 @@ async fn main() {
 
     let scheme = if tls.is_some() { "https" } else { "http" };
     println!("AceSSH web em {scheme}://{bind}");
-    if load_users(&data).is_empty() {
+    if users.is_empty() {
         println!("Modo token único. Token de acesso: {token}");
         println!("(Para usar contas: acessh-server adduser <nome>)");
     } else {

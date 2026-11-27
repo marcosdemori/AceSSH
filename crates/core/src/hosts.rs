@@ -1,7 +1,5 @@
 //! Servidores salvos e importacao de sessoes do MobaXterm.
-//! Senhas NUNCA sao guardadas aqui.
-
-use std::path::Path;
+//! Senhas NUNCA sao guardadas aqui (os servidores ficam no banco, ver `store`).
 
 use serde::{Deserialize, Serialize};
 
@@ -197,29 +195,6 @@ pub fn parse_ssh_config(text: &str) -> ImportResult {
     out
 }
 
-pub fn load(path: &Path) -> Vec<SavedHost> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
-
-pub fn save(path: &Path, hosts: &[SavedHost]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let json = serde_json::to_string_pretty(hosts).map_err(std::io::Error::other)?;
-    std::fs::write(path, json)
-}
-
-/// Insere ou substitui (pelo nome).
-pub fn upsert(list: &mut Vec<SavedHost>, host: SavedHost) {
-    match list.iter_mut().find(|h| h.name == host.name) {
-        Some(existing) => *existing = host,
-        None => list.push(host),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,15 +237,5 @@ mod tests {
         assert_eq!(r.hosts[0].key_path.as_deref(), Some("/k/id"));
         assert_eq!(r.hosts[1].jump.as_deref(), Some("bastion"));
         assert_eq!(r.hosts[2].name, "db");
-    }
-
-    #[test]
-    fn upsert_substitui_pelo_nome() {
-        let mut l = vec![];
-        let h = |p| SavedHost { name: "a".into(), host: "h".into(), port: p, user: "u".into(), key_path: None, group: None, jump: None };
-        upsert(&mut l, h(22));
-        upsert(&mut l, h(2222));
-        assert_eq!(l.len(), 1);
-        assert_eq!(l[0].port, 2222);
     }
 }

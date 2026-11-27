@@ -7,6 +7,7 @@ use std::sync::Arc;
 use acessh_core::engine::{ConnectArgs, Emit, Engine, ImportSummary, Listing, TunnelInfo};
 use acessh_core::snippets::Snippet;
 use acessh_core::hosts::SavedHost;
+use acessh_core::store::{KnownHost, Migration, Recent};
 use acessh_core::sftp::TextFile;
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -67,7 +68,7 @@ fn tunnel_stop(engine: Eng<'_>, id: u32, tunnel_id: u32) {
 }
 
 #[tauri::command]
-fn list_snippets(engine: Eng<'_>) -> Vec<Snippet> {
+fn list_snippets(engine: Eng<'_>) -> Result<Vec<Snippet>, String> {
     engine.list_snippets()
 }
 
@@ -249,8 +250,64 @@ async fn sftp_rename(
 }
 
 #[tauri::command]
-fn list_hosts(engine: Eng<'_>) -> Vec<SavedHost> {
+fn list_hosts(engine: Eng<'_>) -> Result<Vec<SavedHost>, String> {
     engine.list_hosts()
+}
+
+// ---------- impressoes digitais, favoritos, recentes e preferencias (banco SQLite) ----------
+#[tauri::command]
+fn known_hosts_list(engine: Eng<'_>) -> Result<Vec<KnownHost>, String> {
+    engine.known_hosts()
+}
+
+#[tauri::command]
+fn known_host_forget(engine: Eng<'_>, host_id: String) -> Result<Vec<KnownHost>, String> {
+    engine.forget_known_host(&host_id)
+}
+
+#[tauri::command]
+fn favorites_list(engine: Eng<'_>) -> Result<Vec<String>, String> {
+    engine.favorites()
+}
+
+#[tauri::command]
+fn favorite_set(engine: Eng<'_>, name: String, on: bool) -> Result<Vec<String>, String> {
+    engine.set_favorite(&name, on)
+}
+
+#[tauri::command]
+fn recents_list(engine: Eng<'_>) -> Result<Vec<Recent>, String> {
+    engine.recents()
+}
+
+#[tauri::command]
+fn recent_add(engine: Eng<'_>, host: SavedHost, ts: Option<i64>) -> Result<Vec<Recent>, String> {
+    engine.add_recent(&host, ts)
+}
+
+#[tauri::command]
+fn recent_remove(engine: Eng<'_>, name: String) -> Result<Vec<Recent>, String> {
+    engine.remove_recent(&name)
+}
+
+#[tauri::command]
+fn recents_clear(engine: Eng<'_>) -> Result<(), String> {
+    engine.clear_recents()
+}
+
+#[tauri::command]
+fn migration_report(engine: Eng<'_>) -> Option<Migration> {
+    engine.take_migration()
+}
+
+#[tauri::command]
+fn prefs_get(engine: Eng<'_>) -> Result<std::collections::BTreeMap<String, String>, String> {
+    engine.prefs()
+}
+
+#[tauri::command]
+fn pref_set(engine: Eng<'_>, key: String, value: Option<String>) -> Result<(), String> {
+    engine.set_pref(&key, value.as_deref())
 }
 
 #[tauri::command]
@@ -431,7 +488,7 @@ fn main() {
                     }
                 }
             });
-            app.manage(Engine::new(dir, emit));
+            app.manage(Engine::new(dir, emit)?);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -440,6 +497,17 @@ fn main() {
             save_host,
             delete_host,
             import_mobaxterm,
+            known_hosts_list,
+            known_host_forget,
+            favorites_list,
+            favorite_set,
+            recents_list,
+            recent_add,
+            recent_remove,
+            recents_clear,
+            prefs_get,
+            pref_set,
+            migration_report,
             ssh_connect,
             host_key_answer,
             passphrase_answer,

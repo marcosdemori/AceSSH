@@ -12,8 +12,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{oneshot, Mutex};
 
 use crate::hosts::{self, SavedHost};
+use crate::store::{KnownHost, Migration, Recent, Store};
 use crate::logsink::LogSink;
-use crate::snippets::{self, Snippet};
+use crate::snippets::Snippet;
 use crate::sftp::{FileEntry, Sftp, TextFile};
 use crate::ssh::{
     Asks, HostKeyAsk, HostKeyPolicy, KbdAsk, KbdPrompt, PassphraseAsk, ShellEvent, ShellWriter, SshSession,
@@ -112,7 +113,8 @@ struct Conn {
 }
 
 pub struct Engine {
-    dir: PathBuf,
+    /// Banco SQLite com servidores, snippets, impressoes digitais e dados da interface.
+    store: Arc<Store>,
     emit: Emit,
     next_id: AtomicU32,
     next_prompt: AtomicU32,
@@ -145,10 +147,11 @@ pub fn join_remote(dir: &str, name: &str) -> String {
 }
 
 impl Engine {
-    /// `dir` guarda hosts.json e known_hosts.
-    pub fn new(dir: PathBuf, emit: Emit) -> Arc<Self> {
-        Arc::new(Self {
-            dir,
+    /// `dir` guarda o banco `acessh.db` (e, na primeira vez, os arquivos antigos a importar).
+    pub fn new(dir: PathBuf, emit: Emit) -> Result<Arc<Self>, String> {
+        let store = Arc::new(Store::open(&dir)?);
+        Ok(Arc::new(Self {
+            store,
             emit,
             next_id: AtomicU32::new(0),
             next_prompt: AtomicU32::new(0),
@@ -161,37 +164,26 @@ impl Engine {
             transfers: std::sync::Mutex::new(HashMap::new()),
             conns: Mutex::new(HashMap::new()),
             sftps: Mutex::new(HashMap::new()),
-        })
+        }))
     }
 
     // ---------- servidores salvos ----------
-    fn hosts_path(&self) -> PathBuf {
-        self.dir.join("hosts.json")
-    }
-
-    pub fn list_hosts(&self) -> Vec<SavedHost> {
-        hosts::load(&self.hosts_path())
+    pub fn list_hosts(&self) -> Result<Vec<SavedHost>, String> {
+        self.store.list_hosts()
     }
 
     pub fn save_host(&self, host: SavedHost) -> Result<Vec<SavedHost>, String> {
-        let path = self.hosts_path();
-        let mut list = hosts::load(&path);
-        hosts::upsert(&mut list, host);
-        hosts::save(&path, &list).map_err(s)?;
-        Ok(list)
+        self.store.upsert_hosts(std::slice::from_ref(&host))?;
+        self.store.list_hosts()
     }
 
     pub fn delete_host(&self, name: &str) -> Result<Vec<SavedHost>, String> {
-        let path = self.hosts_path();
-        let mut list = hosts::load(&path);
-        list.retain(|h| h.name != name);
-        hosts::save(&path, &list).map_err(s)?;
-        Ok(list)
+        self.store.delete_host(name)?;
+        self.store.list_hosts()
     }
 
     /// Importa de: backup JSON do AceSSH, exportacao do MobaXterm ou `~/.ssh/config`.
     pub fn import_mobaxterm(&self, text: &str) -> Result<ImportSummary, String> {
-        let path = self.hosts_path();
         let parsed = match serde_json::from_str::<Vec<SavedHost>>(text.trim_start_matches('\u{feff}')) {
             Ok(hosts) => hosts::ImportResult { hosts, skipped: 0 },
             Err(_) => {
@@ -199,13 +191,9 @@ impl Engine {
                 if m.hosts.is_empty() { hosts::parse_ssh_config(text) } else { m }
             }
         };
-        let mut list = hosts::load(&path);
         let imported = parsed.hosts.len();
-        for h in parsed.hosts {
-            hosts::upsert(&mut list, h);
-        }
-        hosts::save(&path, &list).map_err(s)?;
-        Ok(ImportSummary { imported, skipped: parsed.skipped, hosts: list })
+        self.store.upsert_hosts(&parsed.hosts)?;
+        Ok(ImportSummary { imported, skipped: parsed.skipped, hosts: self.store.list_hosts()? })
     }
 
     // ---------- SSH ----------
@@ -287,9 +275,9 @@ impl Engine {
             None => Auth::Agent,
         };
         let cfg = HostConfig { name: host.clone(), host, port, user, auth };
-        // Impressoes digitais dos servidores ficam na pasta de dados.
+        // Impressoes digitais dos servidores ficam no banco.
         let policy = HostKeyPolicy::Confirm {
-            store: self.dir.join("known_hosts"),
+            store: self.store.clone(),
             ask: self.host_key_ask(),
         };
         let ask = Some(Asks { passphrase: self.passphrase_ask(), kbd: self.kbd_ask() });
@@ -427,28 +415,69 @@ impl Engine {
     }
 
     // ---------- snippets ----------
-    fn snippets_path(&self) -> PathBuf {
-        self.dir.join("snippets.json")
-    }
-
-    pub fn list_snippets(&self) -> Vec<Snippet> {
-        snippets::load(&self.snippets_path())
+    pub fn list_snippets(&self) -> Result<Vec<Snippet>, String> {
+        self.store.list_snippets()
     }
 
     pub fn save_snippet(&self, item: Snippet) -> Result<Vec<Snippet>, String> {
-        let path = self.snippets_path();
-        let mut list = snippets::load(&path);
-        snippets::upsert(&mut list, item);
-        snippets::save(&path, &list).map_err(s)?;
-        Ok(list)
+        self.store.upsert_snippet(&item)?;
+        self.store.list_snippets()
     }
 
     pub fn delete_snippet(&self, name: &str) -> Result<Vec<Snippet>, String> {
-        let path = self.snippets_path();
-        let mut list = snippets::load(&path);
-        list.retain(|x| x.name != name);
-        snippets::save(&path, &list).map_err(s)?;
-        Ok(list)
+        self.store.delete_snippet(name)?;
+        self.store.list_snippets()
+    }
+
+    // ---------- impressoes digitais, favoritos, recentes e preferencias ----------
+    pub fn known_hosts(&self) -> Result<Vec<KnownHost>, String> {
+        self.store.list_known_hosts()
+    }
+
+    pub fn forget_known_host(&self, id: &str) -> Result<Vec<KnownHost>, String> {
+        self.store.forget_known_host(id)?;
+        self.store.list_known_hosts()
+    }
+
+    pub fn favorites(&self) -> Result<Vec<String>, String> {
+        self.store.favorites()
+    }
+
+    pub fn set_favorite(&self, name: &str, on: bool) -> Result<Vec<String>, String> {
+        self.store.set_favorite(name, on)?;
+        self.store.favorites()
+    }
+
+    pub fn recents(&self) -> Result<Vec<Recent>, String> {
+        self.store.recents()
+    }
+
+    /// Registra uma conexao. `ts` (ms) vem da interface ao migrar dados antigos; senao, agora.
+    pub fn add_recent(&self, host: &SavedHost, ts: Option<i64>) -> Result<Vec<Recent>, String> {
+        self.store.add_recent(host, ts.unwrap_or_else(crate::store::now_ms))?;
+        self.store.recents()
+    }
+
+    pub fn remove_recent(&self, name: &str) -> Result<Vec<Recent>, String> {
+        self.store.remove_recent(name)?;
+        self.store.recents()
+    }
+
+    pub fn clear_recents(&self) -> Result<(), String> {
+        self.store.clear_recents()
+    }
+
+    /// Resumo da migracao dos arquivos antigos feita nesta abertura (uma vez so).
+    pub fn take_migration(&self) -> Option<Migration> {
+        self.store.take_migration()
+    }
+
+    pub fn prefs(&self) -> Result<std::collections::BTreeMap<String, String>, String> {
+        self.store.prefs()
+    }
+
+    pub fn set_pref(&self, key: &str, value: Option<&str>) -> Result<(), String> {
+        self.store.set_pref(key, value)
     }
 
     /// Resposta do usuario ao pedido de confirmacao da chave do servidor.

@@ -7,6 +7,7 @@ pub mod logsink;
 pub mod sftp;
 pub mod snippets;
 pub mod ssh;
+pub mod store;
 
 /// Como autenticar em um servidor.
 #[derive(Debug, Clone)]

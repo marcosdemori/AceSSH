@@ -9,7 +9,7 @@
 
 ---
 
-> **Status: versão inicial (0.1.0).** O código compila e as partes principais foram exercitadas,
+> **Status: versão 0.2.0 (inicial).** O código compila e as partes principais foram exercitadas,
 > mas o projeto é novo e **não passou por testes amplos em servidores variados**. Veja
 > [Limitações conhecidas](#limitações-conhecidas) antes de usar em produção.
 
@@ -153,7 +153,7 @@ cargo run -p acessh-server -- deluser ana
 | Variável | Padrão | Descrição |
 | --- | --- | --- |
 | `ACESSH_BIND` | `127.0.0.1:8080` | Endereço e porta |
-| `ACESSH_DATA` | `data` | Pasta de dados (servidores, contas, `known_hosts`) |
+| `ACESSH_DATA` | `data` | Pasta de dados (`server.db` com as contas e `acessh.db` com servidores e impressões digitais) |
 | `ACESSH_UI_DIR` | `ui/dist` | Interface compilada |
 | `ACESSH_TOKEN` | aleatório | Token do modo sem contas |
 | `ACESSH_TLS_CERT` / `ACESSH_TLS_KEY` | — | Certificado e chave PEM para HTTPS |
@@ -176,8 +176,8 @@ O que o AceSSH faz:
   links simbólicos não são seguidos ao copiar ou apagar pastas.
 
 O que **não** faz (e você deve considerar):
-- A lista de servidores (`hosts.json`) e os snippets ficam **sem criptografia** no disco (sem senhas, mas com
-  nomes, endereços e caminhos de chaves).
+- O banco local (`acessh.db`) fica **sem criptografia** no disco (sem senhas, mas com nomes, endereços,
+  usuários e caminhos de chaves). Qualquer programa com acesso à sua pasta de usuário consegue lê-lo.
 - Não há senha mestra nem bloqueio por inatividade do aplicativo.
 - O modo **broadcast** envia o que você digita a todas as sessões: use com cuidado.
 - O servidor web é pensado para poucos usuários de confiança; não é um serviço multiusuário endurecido.
@@ -188,14 +188,28 @@ O que **não** faz (e você deve considerar):
 
 No desktop (Windows): `%APPDATA%\com.acessh.app\`
 
-| Arquivo | Conteúdo |
-| --- | --- |
-| `hosts.json` | Servidores salvos (sem senhas) |
-| `snippets.json` | Snippets |
-| `known_hosts` | Impressões digitais confiáveis dos servidores |
+Tudo fica num banco **SQLite** (`acessh.db`), embutido no próprio AceSSH: não há nada para instalar.
 
-No servidor web, a mesma estrutura fica em `ACESSH_DATA` (e `ACESSH_DATA/users/<nome>` por conta).
+| Tabela | Conteúdo |
+| --- | --- |
+| `hosts` | Servidores salvos (sem senhas) |
+| `snippets` | Snippets |
+| `known_hosts` | Impressões digitais confiáveis dos servidores (veja **Exibir → Servidores conhecidos**) |
+| `favorites`, `recents` | Favoritos e conexões recentes da tela inicial |
+| `prefs` | Preferências da interface (tema, fonte, grupos recolhidos, abas a reabrir, reconexão) |
+
+No servidor web, cada conta tem seu `acessh.db` em `ACESSH_DATA/users/<nome>` (o modo de token único usa
+`ACESSH_DATA/acessh.db`), e as contas ficam em `ACESSH_DATA/server.db`.
 As senhas guardadas ficam no **Gerenciador de Credenciais do Windows**, sob o serviço `acessh`.
+
+**Atualizando de uma versão anterior:** na primeira abertura, o AceSSH importa `hosts.json`, `snippets.json`
+e `known_hosts` para o banco numa única transação e **apaga os arquivos antigos** depois de gravar.
+Um arquivo ilegível não é importado nem apagado (o aviso sai no console). O servidor web faz o mesmo com o
+`users.json` e se recusa a iniciar se ele estiver ilegível. Favoritos, recentes e preferências que estavam
+no navegador (`localStorage`) também vão para o banco.
+
+**Backup:** feche o AceSSH e copie o `acessh.db` (no servidor web, pare o serviço e copie a pasta
+`ACESSH_DATA`). Para restaurar, coloque a cópia de volta no mesmo lugar com o app fechado.
 
 ## Exportar e importar entre máquinas
 
@@ -207,8 +221,8 @@ O que **não** vai junto e precisa ser refeito na outra máquina:
 - **Senhas** (inclusive as do cofre do Windows): digite novamente.
 - **Chaves privadas:** o arquivo guarda só o **caminho** da chave. Copie a chave para a outra máquina
   (de forma segura) e ajuste o caminho se ele for diferente.
-- **Snippets** e **impressões digitais confiáveis** (`known_hosts`): hoje a exportação cobre só os servidores;
-  copie `snippets.json` manualmente se quiser levá-los. As impressões digitais serão confirmadas de novo.
+- **Snippets, favoritos e impressões digitais**: a exportação cobre só os servidores. Para levar tudo,
+  copie o `acessh.db` inteiro (com o app fechado). Sem ele, as impressões digitais serão confirmadas de novo.
 
 ## Arquitetura
 
