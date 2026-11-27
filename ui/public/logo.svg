@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="AceSSH">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#16233f"/>
+      <stop offset="1" stop-color="#0b1220"/>
+    </linearGradient>
+    <linearGradient id="teal" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5eead4"/>
+      <stop offset="1" stop-color="#14b8a6"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <rect x="6" y="6" width="500" height="500" rx="106" fill="none" stroke="#2dd4bf" stroke-opacity="0.28" stroke-width="4"/>
+  <!-- prompt ">" -->
+  <path d="M150 164 L282 256 L150 348" fill="none" stroke="url(#teal)" stroke-width="46" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- cursor "_" -->
+  <rect x="306" y="320" width="104" height="38" rx="12" fill="#e2e8f0"/>
+</svg>

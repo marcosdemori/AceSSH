@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 240" role="img" aria-label="AceSSH">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#16233f"/><stop offset="1" stop-color="#0b1220"/></linearGradient>
+    <linearGradient id="teal" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5eead4"/><stop offset="1" stop-color="#14b8a6"/></linearGradient>
+  </defs>
+  <g transform="translate(20 20) scale(0.4375)">
+    <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+    <rect x="6" y="6" width="500" height="500" rx="106" fill="none" stroke="#2dd4bf" stroke-opacity="0.28" stroke-width="4"/>
+    <path d="M150 164 L282 256 L150 348" fill="none" stroke="url(#teal)" stroke-width="46" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="306" y="320" width="104" height="38" rx="12" fill="#e2e8f0"/>
+  </g>
+  <text x="270" y="142" font-family="Segoe UI, Arial, sans-serif" font-size="108" font-weight="700" fill="#2dd4bf" letter-spacing="-2">AceSSH</text>
+  <text x="274" y="190" font-family="Segoe UI, Arial, sans-serif" font-size="30" fill="#94a3b8">Acesso a servidores por terminal e SFTP</text>
+</svg>

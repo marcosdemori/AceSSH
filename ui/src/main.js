@@ -1,0 +1,1897 @@
+import { invoke, listen, isTauri, webToken } from "./backend.js";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { Terminal } from "@xterm/xterm";
+import { FitAddon } from "@xterm/addon-fit";
+import { SearchAddon } from "@xterm/addon-search";
+import "@xterm/xterm/css/xterm.css";
+
+const $ = (id) => document.getElementById(id);
+const form = $("connect");
+const tabsEl = $("tabs");
+const termsEl = $("terms");
+const encoder = new TextEncoder();
+
+// A saida do terminal chega em base64.
+function decodeB64(str) {
+  const bin = atob(str);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+// Terminais locais usam comandos "local_*"; sessoes SSH, "ssh_*".
+const sendTo = (t, bytes) => invoke(t.local ? "local_write" : "ssh_write", { id: t.id, data: bytes });
+
+// Tamanho da fonte do terminal (lembrado entre execucoes).
+const GROUPS_KEY = "acessh.groups.collapsed";
+let collapsedGroups = new Set();
+try { collapsedGroups = new Set(JSON.parse(localStorage.getItem(GROUPS_KEY) || "[]")); } catch { /* sem storage */ }
+const THEME_KEY = "acessh.theme";
+const THEMES = {
+  padrao: { label: "Escuro (padrão)", theme: { background: "#0f172a" } },
+  claro: { label: "Claro", theme: { background: "#fafafa", foreground: "#1f2937", cursor: "#1f2937", selectionBackground: "#bfdbfe" } },
+  dracula: { label: "Dracula", theme: { background: "#282a36", foreground: "#f8f8f2", cursor: "#f8f8f2", selectionBackground: "#44475a" } },
+  solarized: { label: "Solarized Dark", theme: { background: "#002b36", foreground: "#93a1a1", cursor: "#93a1a1", selectionBackground: "#073642" } },
+  gruvbox: { label: "Gruvbox", theme: { background: "#282828", foreground: "#ebdbb2", cursor: "#ebdbb2", selectionBackground: "#504945" } },
+};
+let themeName = "padrao";
+try { themeName = localStorage.getItem(THEME_KEY) || "padrao"; } catch { /* sem storage */ }
+if (!THEMES[themeName]) themeName = "padrao";
+const currentTheme = () => THEMES[themeName].theme;
+const FONT_KEY = "acessh.font";
+let termFont = 14;
+try { termFont = Number(localStorage.getItem(FONT_KEY)) || 14; } catch { /* sem storage */ }
+
+let hosts = [];
+let selected = null;
+
+function msg(text, isErr = false) {
+  const m = $("msg");
+  m.textContent = text;
+  m.className = isErr ? "err" : "";
+}
+
+
+// Janela de confirmacao. Resolve true/false. Textos entram via textContent.
+function confirmDialog(title, message, okText = "Confirmar", danger = false, focusCancel = false) {
+  return new Promise((resolve) => {
+    const back = document.createElement("div");
+    back.className = "modal-back";
+    const box = document.createElement("div");
+    box.className = "modal";
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-modal", "true");
+    const h = document.createElement("h3");
+    h.textContent = title;
+    const p = document.createElement("p");
+    p.textContent = message;
+    const btns = document.createElement("div");
+    btns.className = "modal-btns";
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.textContent = "Cancelar";
+    const ok = document.createElement("button");
+    ok.type = "button";
+    ok.textContent = okText;
+    ok.className = danger ? "danger-solid" : "primary";
+    btns.append(cancel, ok);
+    box.append(h, p, btns);
+    back.appendChild(box);
+    document.body.appendChild(back);
+    const done = (v) => {
+      document.removeEventListener("keydown", onKey, true);
+      back.remove();
+      resolve(v);
+    };
+    const onKey = (e) => {
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); done(false); }
+    };
+    document.addEventListener("keydown", onKey, true);
+    cancel.addEventListener("click", () => done(false));
+    ok.addEventListener("click", () => done(true));
+    back.addEventListener("mousedown", (e) => { if (e.target === back) done(false); });
+    (danger || focusCancel ? cancel : ok).focus(); // acao destrutiva: foco no Cancelar
+  });
+}
+
+// ---------- servidores salvos ----------
+function renderList() {
+  const ul = $("list");
+  ul.replaceChildren();
+  const q = $("search").value.trim().toLowerCase();
+  const shown = hosts.filter((h) =>
+    !q || `${h.name} ${h.host} ${h.user}`.toLowerCase().includes(q));
+  if (!shown.length) {
+    const li = document.createElement("li");
+    li.className = "empty";
+    li.textContent = hosts.length
+      ? "Nenhum servidor encontrado."
+      : "Nenhum servidor salvo. Use Novo ou Importar.";
+    ul.appendChild(li);
+    return;
+  }
+  const addHost = (h) => {
+    const li = document.createElement("li"); // textContent: nomes vem de arquivo importado
+    const av = document.createElement("span");
+    av.className = "avatar";
+    av.textContent = (h.name.trim()[0] || "?").toUpperCase();
+    const info = document.createElement("div");
+    info.className = "li-info";
+    const name = document.createElement("div");
+    name.className = "li-name";
+    name.textContent = h.name;
+    const small = document.createElement("small");
+    small.textContent = `${h.user}@${h.host}:${h.port}`;
+    info.append(name, small);
+    li.append(av, info);
+    li.title = `${h.name} — duplo clique para conectar`;
+    if (h.name === selected) li.className = "active";
+    li.addEventListener("click", () => selectHost(h));
+    li.addEventListener("dblclick", () => { selectHost(h); form.requestSubmit(); });
+    ul.appendChild(li);
+  };
+
+  // Agrupa por `group`; "Sem grupo" por ultimo. Com busca ativa, tudo fica aberto.
+  const byGroup = new Map();
+  for (const h of shown) {
+    const g = (h.group || "").trim();
+    if (!byGroup.has(g)) byGroup.set(g, []);
+    byGroup.get(g).push(h);
+  }
+  const names = [...byGroup.keys()].sort((x, y) =>
+    x === "" ? 1 : y === "" ? -1 : x.localeCompare(y, "pt-BR", { sensitivity: "base" }));
+  const onlyUngrouped = names.length === 1 && names[0] === "";
+  for (const g of names) {
+    const items = byGroup.get(g);
+    if (onlyUngrouped) { items.forEach(addHost); continue; }
+    const collapsed = !q && collapsedGroups.has(g);
+    const head = document.createElement("li");
+    head.className = "grp";
+    const arrow = document.createElement("span");
+    arrow.className = "arrow";
+    arrow.textContent = collapsed ? "▸" : "▾";
+    const label = document.createElement("span");
+    label.className = "grp-name";
+    label.textContent = g || "Sem grupo";
+    const count = document.createElement("span");
+    count.className = "grp-count";
+    count.textContent = String(items.length);
+    head.append(arrow, label, count);
+    head.addEventListener("click", () => {
+      if (collapsedGroups.has(g)) collapsedGroups.delete(g); else collapsedGroups.add(g);
+      try { localStorage.setItem(GROUPS_KEY, JSON.stringify([...collapsedGroups])); } catch { /* sem storage */ }
+      renderList();
+    });
+    ul.appendChild(head);
+    if (!collapsed) items.forEach(addHost);
+  }
+  renderGroupOptions();
+  renderJumpOptions();
+}
+
+function renderJumpOptions() {
+  const sel = $("jump");
+  const cur = sel.value;
+  sel.replaceChildren();
+  const none = document.createElement("option");
+  none.value = "";
+  none.textContent = "(conexão direta)";
+  sel.appendChild(none);
+  for (const h of hosts) {
+    if (h.name === selected) continue; // um servidor nao e intermediario de si mesmo
+    const o = document.createElement("option");
+    o.value = h.name;
+    o.textContent = h.name;
+    sel.appendChild(o);
+  }
+  sel.value = [...sel.options].some((o) => o.value === cur) ? cur : "";
+}
+
+function renderGroupOptions() {
+  const dl = $("groups");
+  dl.replaceChildren();
+  const all = [...new Set(hosts.map((h) => (h.group || "").trim()).filter(Boolean))].sort();
+  for (const g of all) {
+    const o = document.createElement("option");
+    o.value = g;
+    dl.appendChild(o);
+  }
+}
+$("search").addEventListener("input", renderList);
+
+function selectHost(h) {
+  selected = h.name;
+  $("name").value = h.name;
+  $("host").value = h.host;
+  $("port").value = h.port;
+  $("user").value = h.user;
+  $("key").value = h.key_path || "";
+  $("group").value = h.group || "";
+  $("password").value = "";
+  renderList();
+  $("jump").value = h.jump || "";
+  $("remember").checked = false;
+  $("password").placeholder = PW_PLACEHOLDER;
+  vaultGet(h).then((pw) => { // senha ja guardada no cofre?
+    if (pw && selected === h.name) {
+      $("remember").checked = true;
+      $("password").placeholder = "Senha salva no cofre (deixe vazio para usá-la)";
+    }
+  });
+  if (activeTab) activate(null); // mostra o formulario para conectar em nova aba
+}
+
+function currentHost() {
+  return {
+    name: $("name").value.trim() || `${$("user").value.trim()}@${$("host").value.trim()}`,
+    host: $("host").value.trim(),
+    port: Number($("port").value) || 22,
+    user: $("user").value.trim(),
+    key_path: $("key").value.trim() || null,
+    group: $("group").value.trim() || null,
+    jump: $("jump").value || null,
+  };
+}
+
+async function loadHosts() {
+  try {
+    hosts = await invoke("list_hosts");
+    renderList();
+  } catch (e) { msg(String(e), true); }
+}
+
+// Limpa o formulario e mostra a tela de nova conexao (menu, atalho e botao "+").
+function newConnection() {
+  selected = null;
+  form.reset();
+  $("port").value = 22;
+  msg("");
+  renderList();
+  activate(null);
+  $("host").focus();
+}
+
+$("save").addEventListener("click", async () => {
+  const h = currentHost();
+  if (!h.host || !h.user) return msg("Informe servidor e usuário.", true);
+  try {
+    hosts = await invoke("save_host", { host: h });
+    selected = h.name;
+    renderList();
+    msg(`Salvo: ${h.name}`);
+  } catch (e) { msg(String(e), true); }
+});
+
+$("delete").addEventListener("click", async () => {
+  if (!selected) return msg("Selecione um servidor na lista.", true);
+  if (!(await confirmDialog("Excluir servidor", `Excluir "${selected}" da lista? A conexão não será afetada.`, "Excluir", true))) return;
+  try {
+    const gone = hosts.find((h) => h.name === selected);
+    hosts = await invoke("delete_host", { name: selected });
+    if (gone) vaultDelete(gone);
+    selected = null;
+    renderList();
+    msg("Excluído.");
+  } catch (e) { msg(String(e), true); }
+});
+
+if (!isTauri) $("pickKey").style.display = "none"; // no web a chave e um caminho no servidor
+$("pickKey").addEventListener("click", async () => {
+  try {
+    const path = await open({ multiple: false, directory: false, title: "Escolha a chave privada" });
+    if (path) $("key").value = path;
+  } catch (e) { msg(String(e), true); }
+});
+
+$("file").addEventListener("change", async (ev) => {
+  const file = ev.target.files[0];
+  ev.target.value = "";
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const r = await invoke("import_mobaxterm", { text });
+    hosts = r.hosts;
+    renderList();
+    msg(`Importados: ${r.imported}. Ignorados: ${r.skipped}.`);
+  } catch (e) { msg(String(e), true); }
+});
+
+// ---------- abas ----------
+const tabs = [];              // ordem das abas
+const tabsById = new Map();   // id da sessao -> aba
+const pending = new Map();    // id -> saidas que chegaram antes da aba ter id
+let activeTab = null;         // null = formulario
+
+function renderTabs() {
+  tabsEl.style.display = tabs.length ? "flex" : "none";
+  tabsEl.replaceChildren();
+  for (const t of tabs) {
+    const el = document.createElement("div");
+    el.className = "tab" + (t === activeTab ? " active" : "") + (t.closed ? " closed" : "");
+    const label = document.createElement("span");
+    label.textContent = (t.logging ? "\u23FA " : "") + t.title;
+    const x = document.createElement("button");
+    x.type = "button";
+    x.textContent = "×";
+    x.title = "Fechar aba";
+    x.addEventListener("click", (e) => { e.stopPropagation(); closeTab(t); });
+    el.append(label, x);
+    el.addEventListener("click", () => activate(t));
+    tabsEl.appendChild(el);
+  }
+  const plus = document.createElement("button");
+  plus.id = "newtab";
+  plus.type = "button";
+  plus.textContent = "+";
+  plus.title = "Nova conexão";
+  plus.addEventListener("click", newConnection);
+  tabsEl.appendChild(plus);
+  updateStatus();
+  if (activeTab && !activeTab.closed && !activeTab.local) {
+    const fb = document.createElement("button");
+    fb.id = "filesbtn";
+    fb.type = "button";
+    fb.textContent = activeTab.filesOpen ? "Ocultar arquivos" : "Arquivos (SFTP)";
+    fb.addEventListener("click", () => toggleFiles(activeTab));
+    tabsEl.appendChild(fb);
+  }
+}
+
+// ---------- painel de arquivos (SFTP) ----------
+function humanSize(n) {
+  if (n < 1024) return `${n} B`;
+  const u = ["KB", "MB", "GB", "TB"];
+  let i = -1;
+  do { n /= 1024; i++; } while (n >= 1024 && i < u.length - 1);
+  return `${n.toFixed(n < 10 ? 1 : 0)} ${u[i]}`;
+}
+
+function joinPath(dir, name) {
+  return dir.endsWith("/") ? dir + name : `${dir}/${name}`;
+}
+
+function parentPath(p) {
+  const up = p.replace(/\/[^/]*\/?$/, "");
+  return up === "" ? "/" : up;
+}
+
+function mkBtn(text, title) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.textContent = text;
+  if (title) b.title = title;
+  return b;
+}
+
+function fstatus(tab, text, isErr = false) {
+  tab.fp.status.textContent = text;
+  tab.fp.status.className = "fstatus" + (isErr ? " err" : "");
+  tab.fp.bar.style.display = "none";
+}
+
+function fprogress(tab, name, done, total) {
+  const pct = total > 0 ? Math.min(100, Math.floor((done / total) * 100)) : 0;
+  tab.fp.status.textContent = `${name}: ${humanSize(done)}${total ? ` / ${humanSize(total)} (${pct}%)` : ""}`;
+  tab.fp.status.className = "fstatus";
+  tab.fp.bar.style.display = "block";
+  tab.fp.bar.firstChild.style.width = `${pct}%`;
+}
+
+// ---------- fila de transferencias ----------
+let nextTransfer = 0;
+
+function enqueue(tab, name, label, run) {
+  tab.queue.push({ tid: ++nextTransfer, name, label, run, state: "queued", done: 0, total: 0, error: "", abort: null });
+  renderQueue(tab);
+  pump(tab);
+}
+
+async function pump(tab) {
+  if (tab.pumping) return;
+  tab.pumping = true;
+  let any = false;
+  for (;;) {
+    const job = tab.queue.find((j) => j.state === "queued");
+    if (!job) break;
+    job.state = "running";
+    renderQueue(tab);
+    try {
+      await job.run(job);
+      job.state = "done";
+      any = true;
+    } catch (e) {
+      const m = e instanceof Error ? e.message : String(e);
+      job.state = /cancelad|abort/i.test(m) ? "cancelled" : "error";
+      job.error = m;
+    }
+    renderQueue(tab);
+    if (job.state !== "error") setTimeout(() => dropJob(tab, job), 4000);
+  }
+  tab.pumping = false;
+  if (any && tab.cwd) await loadFiles(tab, tab.cwd);
+}
+
+function dropJob(tab, job) {
+  const i = tab.queue.indexOf(job);
+  if (i >= 0) tab.queue.splice(i, 1);
+  renderQueue(tab);
+}
+
+function cancelJob(tab, job) {
+  if (job.state === "queued") { job.state = "cancelled"; dropJob(tab, job); return; }
+  if (job.state !== "running") return dropJob(tab, job); // concluido/erro: so dispensa
+  if (isTauri) invoke("transfer_cancel", { transferId: job.tid }).catch(() => {});
+  else if (job.abort) job.abort.abort();
+}
+
+function renderQueue(tab) {
+  const box = tab.fp.queue;
+  box.replaceChildren();
+  box.style.display = tab.queue.length ? "block" : "none";
+  for (const j of tab.queue) {
+    const row = document.createElement("div");
+    row.className = "fq-row" + (j.state === "error" ? " err" : "");
+    const label = document.createElement("span");
+    label.className = "fq-name";
+    label.textContent = j.label;
+    const info = document.createElement("span");
+    info.className = "fq-info";
+    const pct = j.total > 0 ? Math.min(100, Math.floor((j.done / j.total) * 100)) : 0;
+    info.textContent = {
+      queued: "na fila",
+      running: j.total ? `${pct}% · ${humanSize(j.done)}/${humanSize(j.total)}` : "enviando…",
+      done: "concluído",
+      cancelled: "cancelado",
+      error: j.error,
+    }[j.state];
+    info.title = j.error || "";
+    const x = mkBtn(j.state === "running" || j.state === "queued" ? "Cancelar" : "✕", j.state === "error" ? "Dispensar" : "Cancelar");
+    x.addEventListener("click", () => cancelJob(tab, j));
+    row.append(label, info, x);
+    if (j.state === "running") {
+      const bar = document.createElement("div");
+      bar.className = "fq-bar";
+      const fill = document.createElement("div");
+      fill.style.width = `${pct}%`;
+      bar.appendChild(fill);
+      row.appendChild(bar);
+    }
+    box.appendChild(row);
+  }
+}
+
+// Envia arquivos/pastas para a pasta atual (desktop: caminhos locais; web: objetos File).
+async function uploadItems(tab, items) {
+  if (tab.id === null || !tab.cwd) return;
+  const dir = tab.cwd;
+  for (const it of items) {
+    const name = isTauri ? it.split(/[\\/]/).pop() : it.name;
+    if (tab.entries.some((e) => e.name === name)) {
+      const go = await confirmDialog("Substituir arquivo", `"${name}" já existe nesta pasta. Substituir?`, "Substituir", true);
+      if (!go) continue;
+    }
+    enqueue(tab, name, `\u2B06 ${name}`, async (job) => {
+      if (isTauri) {
+        await invoke("sftp_upload", { id: tab.id, local: it, remoteDir: dir, transferId: job.tid });
+      } else {
+        job.abort = new AbortController();
+        const q = new URLSearchParams({ id: tab.id, dir, name });
+        const r = await fetch(`/api/upload?${q}`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${webToken()}` },
+          body: it,
+          signal: job.abort.signal,
+        });
+        if (!r.ok) throw new Error(await r.text());
+      }
+    });
+  }
+}
+
+function buildFilesPanel(tab) {
+  const el = document.createElement("div");
+  el.className = "files";
+  const head = document.createElement("div");
+  head.className = "fhead";
+  const up = mkBtn("↑", "Pasta acima");
+  const refresh = mkBtn("⟳", "Atualizar");
+  const upload = mkBtn("Enviar", "Enviar arquivos para esta pasta");
+  const mk = mkBtn("Nova pasta");
+  head.append(up, refresh, upload);
+  if (isTauri) {
+    const upDir = mkBtn("Enviar pasta", "Enviar uma pasta inteira para esta pasta");
+    upDir.addEventListener("click", async () => {
+      try {
+        const dir = await open({ multiple: false, directory: true, title: "Escolha a pasta para enviar" });
+        if (!dir) return;
+        await uploadItems(tab, [dir]);
+      } catch (e) { fstatus(tab, String(e), true); }
+    });
+    head.append(upDir);
+  }
+  head.append(mk);
+  const path = document.createElement("div");
+  path.className = "fpath";
+  const mkrow = document.createElement("div");
+  mkrow.className = "fmk";
+  const mkinput = document.createElement("input");
+  mkinput.placeholder = "Nome da nova pasta";
+  const mkok = mkBtn("Criar");
+  mkrow.append(mkinput, mkok);
+  const list = document.createElement("div");
+  list.className = "flist";
+  const bar = document.createElement("div");
+  bar.className = "fbar";
+  bar.appendChild(document.createElement("div"));
+  const status = document.createElement("div");
+  status.className = "fstatus";
+  const webFile = document.createElement("input"); // seletor de arquivos no modo web
+  webFile.type = "file";
+  webFile.multiple = true;
+  webFile.hidden = true;
+  const queue = document.createElement("div");
+  queue.className = "fq";
+  queue.style.display = "none";
+  el.append(head, path, mkrow, list, queue, bar, status, webFile);
+  tab.fp = { el, path, list, status, bar, queue };
+  webFile.addEventListener("change", () => {
+    const files = [...webFile.files];
+    webFile.value = "";
+    if (files.length) uploadItems(tab, files);
+  });
+  if (!isTauri) { // arrastar e soltar no modo web
+    el.addEventListener("dragover", (e) => e.preventDefault());
+    el.addEventListener("drop", (e) => {
+      e.preventDefault();
+      const files = [...e.dataTransfer.files];
+      if (files.length) uploadItems(tab, files);
+    });
+  }
+
+  up.addEventListener("click", () => tab.cwd && loadFiles(tab, parentPath(tab.cwd)));
+  refresh.addEventListener("click", () => loadFiles(tab, tab.cwd));
+  mk.addEventListener("click", () => {
+    mkrow.style.display = mkrow.style.display === "flex" ? "none" : "flex";
+    mkinput.focus();
+  });
+  const doMk = async () => {
+    const name = mkinput.value.trim();
+    if (!name) return;
+    try {
+      await invoke("sftp_mkdir", { id: tab.id, dir: tab.cwd, name });
+      mkinput.value = "";
+      mkrow.style.display = "none";
+      await loadFiles(tab, tab.cwd);
+    } catch (e) { fstatus(tab, String(e), true); }
+  };
+  mkok.addEventListener("click", doMk);
+  mkinput.addEventListener("keydown", (e) => { if (e.key === "Enter") doMk(); });
+  upload.addEventListener("click", async () => {
+    if (!isTauri) return webFile.click();
+    try {
+      let picked = await open({ multiple: true, directory: false, title: "Escolha arquivos para enviar" });
+      if (!picked) return;
+      if (!Array.isArray(picked)) picked = [picked];
+      await uploadItems(tab, picked);
+    } catch (e) { fstatus(tab, String(e), true); }
+  });
+}
+
+
+// ---------- editor de arquivos de texto ----------
+let editorOpen = false;
+
+async function openEditor(tab, f) {
+  if (editorOpen) return;
+  const remote = joinPath(tab.cwd, f.name);
+  fstatus(tab, `Abrindo ${f.name}…`);
+  let file;
+  try {
+    file = await invoke("sftp_read_text", { id: tab.id, path: remote });
+  } catch (e) { return fstatus(tab, String(e), true); }
+  fstatus(tab, "");
+  editorOpen = true;
+
+  const crlf = file.content.includes("\r\n"); // preserva o fim de linha original
+  const back = document.createElement("div");
+  back.className = "modal-back";
+  const box = document.createElement("div");
+  box.className = "editor";
+  const head = document.createElement("div");
+  head.className = "editor-head";
+  const title = document.createElement("span");
+  title.className = "editor-title";
+  title.textContent = remote;
+  const state = document.createElement("span");
+  state.className = "editor-state";
+  const save_ = document.createElement("button");
+  save_.type = "button";
+  save_.className = "primary";
+  save_.textContent = "Salvar";
+  const reload = document.createElement("button");
+  reload.type = "button";
+  reload.textContent = "Recarregar";
+  const close = document.createElement("button");
+  close.type = "button";
+  close.textContent = "Fechar";
+  head.append(title, state, reload, save_, close);
+  const ta = document.createElement("textarea");
+  ta.className = "editor-text";
+  ta.spellcheck = false;
+  ta.value = file.content;
+  const foot = document.createElement("div");
+  foot.className = "editor-foot";
+  box.append(head, ta, foot);
+  back.appendChild(box);
+  document.body.appendChild(back);
+  ta.focus();
+
+  let saved = ta.value;
+  let modified = file.modified;
+  const dirty = () => ta.value !== saved;
+  const refresh = () => {
+    state.textContent = dirty() ? "● não salvo" : "";
+    foot.textContent = `${ta.value.split("\n").length} linhas${crlf ? " · CRLF" : ""} · UTF-8`;
+  };
+  refresh();
+  ta.addEventListener("input", refresh);
+
+  const doSave = async () => {
+    try {
+      const text = crlf ? ta.value.replace(/\n/g, "\r\n") : ta.value;
+      modified = await invoke("sftp_write_text", {
+        id: tab.id, path: remote, content: text, expectedModified: modified,
+      });
+      saved = ta.value;
+      refresh();
+      foot.textContent = "Salvo. " + foot.textContent;
+    } catch (e) { foot.textContent = `Erro ao salvar: ${e}`; }
+  };
+  const doClose = async () => {
+    if (dirty() && !(await confirmDialog("Descartar alterações", "Há alterações não salvas. Fechar mesmo assim?", "Descartar", true))) return;
+    back.remove();
+    editorOpen = false;
+    loadFiles(tab, tab.cwd);
+  };
+  const doReload = async () => {
+    if (dirty() && !(await confirmDialog("Recarregar", "Isso descarta as alterações não salvas. Continuar?", "Recarregar", true))) return;
+    try {
+      const fresh = await invoke("sftp_read_text", { id: tab.id, path: remote });
+      ta.value = fresh.content;
+      saved = fresh.content;
+      modified = fresh.modified;
+      refresh();
+    } catch (e) { foot.textContent = String(e); }
+  };
+  save_.addEventListener("click", doSave);
+  close.addEventListener("click", doClose);
+  reload.addEventListener("click", doReload);
+  ta.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") { e.preventDefault(); doSave(); }
+    else if (e.key === "Escape") { e.preventDefault(); doClose(); }
+    else if (e.key === "Tab") { e.preventDefault(); ta.setRangeText("\t", ta.selectionStart, ta.selectionEnd, "end"); refresh(); }
+  });
+}
+
+function renderFiles(tab) {
+  const { path, list } = tab.fp;
+  path.textContent = tab.cwd;
+  list.replaceChildren();
+  for (const f of tab.entries) {
+    const row = document.createElement("div");
+    row.className = "frow";
+    const name = document.createElement("span"); // textContent: nomes vem do servidor
+    name.className = "fname" + (f.is_dir ? " dir" : "");
+    name.textContent = (f.is_dir ? "📁 " : "") + f.name;
+    name.title = f.name;
+    if (f.is_dir) name.addEventListener("click", () => loadFiles(tab, joinPath(tab.cwd, f.name)));
+    else {
+      name.classList.add("file");
+      name.title = `${f.name} — clique para abrir e editar`;
+      name.addEventListener("click", () => openEditor(tab, f));
+    }
+    const size = document.createElement("span");
+    size.className = "fsize";
+    size.textContent = f.is_dir ? "" : humanSize(f.size);
+    row.append(name, size);
+
+    if (!f.is_dir) {
+      const dl = mkBtn("⬇", "Baixar");
+      dl.addEventListener("click", async () => {
+        try {
+          const remote = joinPath(tab.cwd, f.name);
+          if (!isTauri) { // o navegador baixa por um bilhete de uso unico
+            const ticket = await invoke("download_ticket", { id: tab.id, remote });
+            const a = document.createElement("a");
+            a.href = `/api/download?ticket=${encodeURIComponent(ticket)}`;
+            a.download = f.name;
+            a.click();
+            return fstatus(tab, `Download iniciado: ${f.name}`);
+          }
+          const local = await save({ defaultPath: f.name, title: "Salvar arquivo" });
+          if (!local) return;
+          enqueue(tab, f.name, `\u2B07 ${f.name}`, (job) =>
+            invoke("sftp_download", { id: tab.id, remote, local, transferId: job.tid }));
+        } catch (e) { fstatus(tab, String(e), true); }
+      });
+      row.appendChild(dl);
+    }
+
+    if (f.is_dir && isTauri) {
+      const dd = mkBtn("\u2B07", "Baixar pasta inteira");
+      dd.addEventListener("click", async () => {
+        try {
+          const dest = await open({ multiple: false, directory: true, title: "Onde salvar a pasta?" });
+          if (!dest) return;
+          const remote = joinPath(tab.cwd, f.name);
+          enqueue(tab, f.name, `\u2B07 ${f.name}/`, (job) =>
+            invoke("sftp_download_dir", { id: tab.id, remote, localParent: dest, transferId: job.tid }));
+        } catch (e) { fstatus(tab, String(e), true); }
+      });
+      row.appendChild(dd);
+    }
+    const ren = mkBtn("✎", "Renomear");
+    ren.addEventListener("click", () => {
+      const input = document.createElement("input");
+      input.value = f.name;
+      input.style.flex = "1";
+      name.replaceWith(input);
+      input.focus();
+      input.select();
+      let done = false;
+      const finish = async (apply) => {
+        if (done) return;
+        done = true;
+        const to = input.value.trim();
+        if (apply && to && to !== f.name) {
+          try { await invoke("sftp_rename", { id: tab.id, dir: tab.cwd, from: f.name, to }); }
+          catch (e) { fstatus(tab, String(e), true); }
+        }
+        loadFiles(tab, tab.cwd);
+      };
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") finish(true);
+        if (e.key === "Escape") finish(false);
+      });
+      input.addEventListener("blur", () => finish(false));
+    });
+    row.appendChild(ren);
+
+    const del = mkBtn("🗑", "Excluir");
+    del.addEventListener("click", async () => {
+      const ok = await confirmDialog(
+        f.is_dir ? "Excluir pasta" : "Excluir arquivo",
+        f.is_dir
+          ? `Apagar "${f.name}" e TODO o conteúdo dentro dela? Isso não pode ser desfeito.`
+          : `Apagar "${f.name}"? Isso não pode ser desfeito.`,
+        "Excluir",
+        true,
+      );
+      if (!ok) return;
+      try {
+        await invoke("sftp_remove", { id: tab.id, path: joinPath(tab.cwd, f.name), isDir: f.is_dir });
+        await loadFiles(tab, tab.cwd);
+        fstatus(tab, `Excluído: ${f.name}`);
+      } catch (e) { fstatus(tab, String(e), true); }
+    });
+    row.appendChild(del);
+    list.appendChild(row);
+  }
+}
+
+async function loadFiles(tab, path = null) {
+  if (tab.id === null) return fstatus(tab, "Aguarde a conexão terminar.", true);
+  fstatus(tab, "Carregando…");
+  try {
+    const r = await invoke("sftp_list", { id: tab.id, path });
+    tab.cwd = r.path;
+    tab.entries = r.entries;
+    renderFiles(tab);
+    fstatus(tab, `${r.entries.length} itens`);
+  } catch (e) { fstatus(tab, String(e), true); }
+}
+
+function toggleFiles(tab) {
+  tab.filesOpen = !tab.filesOpen;
+  tab.fp.el.style.display = tab.filesOpen ? "flex" : "none";
+  renderTabs();
+  requestAnimationFrame(() => tab.fit.fit());
+  if (tab.filesOpen && !tab.cwd) loadFiles(tab, null);
+}
+
+let splitTab = null; // aba mostrada ao lado da ativa (divisao de tela)
+
+function activate(tab) {
+  if (tab && tab === splitTab) splitTab = activeTab && activeTab !== tab ? activeTab : null; // troca de lado
+  if (!tab || !tabs.includes(splitTab)) splitTab = null;
+  activeTab = tab;
+  for (const t of tabs) {
+    const show = t === tab || (tab && t === splitTab);
+    t.el.style.display = show ? "flex" : "none";
+    t.el.classList.toggle("left", !!splitTab && t === tab);
+    t.el.classList.toggle("right", !!splitTab && t === splitTab);
+  }
+  $("home").style.display = tab ? "none" : "grid";
+  renderTabs();
+  if (tab) {
+    tab.fit.fit();
+    if (splitTab) splitTab.fit.fit();
+    tab.term.focus();
+  }
+}
+
+function toggleSplit() {
+  if (splitTab) { splitTab = null; return activate(activeTab); }
+  const others = tabs.filter((t) => t !== activeTab && !t.closed);
+  if (!activeTab || !others.length) return statusNote("Abra outra sessão para dividir a tela.");
+  splitTab = others[0];
+  activate(activeTab);
+}
+
+function createTab(title) {
+  const el = document.createElement("div");
+  el.className = "term";
+  const box = document.createElement("div");
+  box.className = "termbox";
+  el.appendChild(box);
+  termsEl.appendChild(el);
+  const term = new Terminal({
+    cursorBlink: true,
+    fontFamily: "Consolas, monospace",
+    fontSize: termFont,
+    theme: currentTheme(),
+  });
+  const fit = new FitAddon();
+  term.loadAddon(fit);
+  const search = new SearchAddon();
+  term.loadAddon(search);
+  const tab = { id: null, title, el, term, fit, search, queue: [], pumping: false, closed: false, filesOpen: false, cwd: null, entries: [], fp: null };
+  buildFilesPanel(tab);
+  el.appendChild(tab.fp.el);
+  tabs.push(tab);
+  activate(tab); // precisa estar visivel antes de abrir/medir o terminal
+  term.open(box);
+  fit.fit();
+
+  term.onData((d) => {
+    if (tab.id === null || tab.closed) return;
+    const bytes = Array.from(encoder.encode(d));
+    // Em modo broadcast, a digitacao vai para todas as sessoes ativas.
+    const targets = broadcast ? tabs.filter((t) => t.id !== null && !t.closed) : [tab];
+    for (const t of targets) sendTo(t, bytes);
+  });
+
+  // Copiar/colar: Ctrl+C copia se houver selecao (senao e o ^C normal), Ctrl+Shift+C/V sempre.
+  term.attachCustomKeyEventHandler((e) => {
+    if (e.type !== "keydown" || !e.ctrlKey || e.altKey) return true;
+    const k = e.key.toLowerCase();
+    if (k === "c" && (e.shiftKey || term.hasSelection())) {
+      copySelection(term);
+      return false;
+    }
+    if (k === "v") return false; // o navegador dispara o evento "paste", tratado abaixo
+    return true;
+  });
+  // Colar com mais de uma linha pode executar comandos: pede confirmacao.
+  box.addEventListener("paste", async (e) => {
+    const text = e.clipboardData ? e.clipboardData.getData("text") : "";
+    e.preventDefault();
+    e.stopPropagation();
+    await pasteText(term, text);
+  }, true);
+  // Botao direito: copia a selecao; sem selecao, cola.
+  box.addEventListener("contextmenu", async (e) => {
+    e.preventDefault();
+    if (term.hasSelection()) { copySelection(term); term.clearSelection(); return; }
+    try { await pasteText(term, await navigator.clipboard.readText()); } catch { /* permissao negada */ }
+  });
+  term.onResize(({ cols, rows }) => {
+    if (tab.id !== null && !tab.closed) invoke(tab.local ? "local_resize" : "ssh_resize", { id: tab.id, cols, rows });
+  });
+  return tab;
+}
+
+function removeTab(tab) {
+  const i = tabs.indexOf(tab);
+  if (i >= 0) tabs.splice(i, 1);
+  if (tab.id !== null) tabsById.delete(tab.id);
+  if (splitTab === tab) splitTab = null;
+  tab.term.dispose();
+  tab.el.remove();
+  persistTabs();
+  if (activeTab === tab) {
+    activate(tabs[Math.min(i, tabs.length - 1)] || null);
+  } else {
+    renderTabs();
+  }
+}
+
+async function closeTab(tab) {
+  if (tab.id !== null && !tab.closed) {
+    if (!(await confirmDialog("Fechar aba", `Encerrar a sessão com "${tab.title}"?`, "Encerrar", true))) return;
+    try { await invoke(tab.local ? "local_close" : "ssh_close", { id: tab.id }); } catch (_) { /* ja encerrada */ }
+  }
+  removeTab(tab);
+}
+
+window.addEventListener("resize", () => { if (activeTab) activeTab.fit.fit(); if (splitTab) splitTab.fit.fit(); });
+
+async function setupEvents() {
+  await listen("ssh-output", (e) => {
+    const { id, data } = e.payload;
+    const tab = tabsById.get(id);
+    const bytes = decodeB64(data);
+    if (tab) tab.term.write(bytes);
+    else {
+      if (!pending.has(id)) pending.set(id, []);
+      pending.get(id).push(bytes);
+    }
+  });
+  // Servidor novo: mostra a impressao digital e pergunta se confia.
+  await listen("host-key-prompt", async (e) => {
+    const { prompt_id, host, fingerprint } = e.payload;
+    const ok = await confirmDialog(
+      "Servidor desconhecido",
+      `Primeira conexão com ${host}.\n\nImpressão digital (SHA256):\n${fingerprint}\n\n` +
+        "Confirme com o administrador do servidor antes de confiar. Se for diferente, cancele.",
+      "Confiar e conectar",
+      false,
+      true,
+    );
+    try { await invoke("host_key_answer", { promptId: prompt_id, accept: ok }); } catch { /* conexao ja encerrada */ }
+  });
+  // Chave privada protegida: pede a senha (nunca e guardada).
+  await listen("passphrase-prompt", async (e) => {
+    const { prompt_id, key_path } = e.payload;
+    const pass = await inputDialog("Chave protegida por senha", `Digite a senha da chave:\n${key_path}`, { password: true, okText: "Desbloquear" });
+    try { await invoke("passphrase_answer", { promptId: prompt_id, pass }); } catch { /* conexao ja encerrada */ }
+  });
+  // Autenticacao por codigo (2FA / keyboard-interactive): um campo por pergunta do servidor.
+  await listen("kbd-prompt", async (e) => {
+    const { prompt_id, name, instructions, prompts } = e.payload;
+    const answers = await promptsDialog(name || "Verificação em duas etapas", instructions, prompts);
+    try { await invoke("kbd_answer", { promptId: prompt_id, answers }); } catch { /* conexao ja encerrada */ }
+  });
+  await listen("sftp-progress", (e) => {
+    const { id, name, done, total, transfer_id } = e.payload;
+    const tab = tabsById.get(id);
+    if (!tab || !tab.fp) return;
+    // No web o envio e por HTTP (sem id de transferencia): casa pelo nome.
+    const job = tab.queue.find((j) => j.state === "running" && (transfer_id ? j.tid === transfer_id : j.name === name));
+    if (job) { job.done = done; job.total = total; renderQueue(tab); }
+  });
+  await listen("ssh-closed", (e) => {
+    const tab = tabsById.get(e.payload.id);
+    if (!tab) return;
+    tab.closed = true;
+    renderTabs();
+    if (e.payload.lost && autoReconnect && tab.host && !tab.reconnecting) {
+      reconnectTab(tab, e.payload.id);
+      return;
+    }
+    persistTabs();
+    tab.term.write("\r\n\x1b[33m[sessão encerrada — feche a aba]\x1b[0m\r\n");
+  });
+}
+const eventsReady = setupEvents();
+
+// Arrastar arquivos do Windows para o painel (só no desktop; o web usa o evento "drop" do DOM).
+if (isTauri) {
+  getCurrentWebview().onDragDropEvent((ev) => {
+    if (ev.payload.type !== "drop") return;
+    const tab = activeTab;
+    if (!tab || tab.closed || tab.local || tab.id === null || !ev.payload.paths.length) return;
+    (async () => { // abre o painel se preciso e envia para a pasta atual
+      if (!tab.filesOpen) toggleFiles(tab);
+      if (!tab.cwd) await loadFiles(tab, null);
+      uploadItems(tab, ev.payload.paths);
+    })();
+  });
+}
+
+// ---------- barra de status ----------
+let appVersion = "";
+
+function updateStatus() {
+  const live = tabs.filter((t) => !t.closed).length;
+  const left = $("st-left");
+  left.replaceChildren();
+  const dot = document.createElement("span");
+  dot.className = "dot" + (live ? " on" : "");
+  left.append(dot, live ? `${live} sessão(ões) ativa(s)` : "Pronto");
+  if (typeof renderHome === "function" && !activeTab) renderHome();
+  $("st-right").textContent =
+    (broadcast ? "\u26A0 BROADCAST ATIVO · " : "") +
+    (activeTab ? `${activeTab.title} · ` : "") + `AceSSH${appVersion ? ` v${appVersion}` : ""}`;
+}
+
+// ---------- janelas: Sobre e atalhos ----------
+function infoDialog(build) {
+  const back = document.createElement("div");
+  back.className = "modal-back";
+  const box = document.createElement("div");
+  box.className = "modal";
+  box.setAttribute("role", "dialog");
+  box.setAttribute("aria-modal", "true");
+  const close = document.createElement("button");
+  close.type = "button";
+  close.className = "primary";
+  close.textContent = "Fechar";
+  const btns = document.createElement("div");
+  btns.className = "modal-btns";
+  btns.appendChild(close);
+  build(box);
+  box.appendChild(btns);
+  back.appendChild(box);
+  document.body.appendChild(back);
+  const done = () => { document.removeEventListener("keydown", onKey, true); back.remove(); };
+  const onKey = (e) => { if (e.key === "Escape" || e.key === "Enter") { e.preventDefault(); done(); } };
+  document.addEventListener("keydown", onKey, true);
+  close.addEventListener("click", done);
+  back.addEventListener("mousedown", (e) => { if (e.target === back) done(); });
+  close.focus();
+  return box;
+}
+
+function showAbout() {
+  infoDialog((box) => {
+    box.classList.add("about");
+    const img = document.createElement("img");
+    img.src = "/logo.svg";
+    img.alt = "";
+    const h = document.createElement("h3");
+    h.textContent = "AceSSH";
+    const ver = document.createElement("div");
+    ver.className = "ver";
+    ver.textContent = appVersion ? `Versão ${appVersion}` : "";
+    const p1 = document.createElement("p");
+    p1.textContent = "Acesso a servidores por terminal (SSH) e arquivos (SFTP), no desktop e no navegador.";
+    const p2 = document.createElement("p");
+    p2.style.color = "var(--muted)";
+    p2.textContent = "Feito com Rust, Tauri, russh e xterm.js.";
+    box.append(img, h, ver, p1, p2);
+  });
+}
+
+function showShortcuts() {
+  infoDialog((box) => {
+    const h = document.createElement("h3");
+    h.textContent = "Atalhos de teclado";
+    const grid = document.createElement("div");
+    grid.className = "keys";
+    for (const [k, d] of SHORTCUTS) {
+      const kbd = document.createElement("kbd");
+      kbd.textContent = k;
+      const span = document.createElement("span");
+      span.textContent = d;
+      grid.append(kbd, span);
+    }
+    box.append(h, grid);
+  });
+}
+
+
+// ---------- ajudas: area de transferencia, dialogos de texto, cofre ----------
+let broadcast = false;
+const PW_PLACEHOLDER = "Senha (vazio: chave ou ssh-agent)";
+
+function statusNote(text) {
+  $("st-right").textContent = text;
+  setTimeout(updateStatus, 3000);
+}
+
+async function copySelection(term) {
+  const text = term.getSelection();
+  if (!text) return;
+  try { await navigator.clipboard.writeText(text); } catch { statusNote("Não foi possível copiar."); }
+}
+
+async function pasteText(term, text) {
+  if (!text) return;
+  if (/[\r\n]/.test(text.replace(/[\r\n]+$/, ""))) { // varias linhas: confirma antes
+    const ok = await confirmDialog("Colar várias linhas", `O texto tem ${text.split(/\r?\n/).length} linhas e pode executar comandos ao colar. Continuar?`, "Colar", true);
+    if (!ok) return;
+  }
+  term.paste(text);
+}
+
+// Dialogo com um campo de texto (senha opcional). Resolve o texto, ou null se cancelar.
+function inputDialog(title, message, { password = false, okText = "OK" } = {}) {
+  return new Promise((resolve) => {
+    const back = document.createElement("div");
+    back.className = "modal-back";
+    const box = document.createElement("div");
+    box.className = "modal";
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-modal", "true");
+    const h = document.createElement("h3");
+    h.textContent = title;
+    const p = document.createElement("p");
+    p.textContent = message;
+    const input = document.createElement("input");
+    input.type = password ? "password" : "text";
+    input.autocomplete = "off";
+    input.style.cssText = "width:100%;margin-bottom:14px";
+    const btns = document.createElement("div");
+    btns.className = "modal-btns";
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.textContent = "Cancelar";
+    const ok = document.createElement("button");
+    ok.type = "button";
+    ok.className = "primary";
+    ok.textContent = okText;
+    btns.append(cancel, ok);
+    box.append(h, p, input, btns);
+    back.appendChild(box);
+    document.body.appendChild(back);
+    const done = (v) => { document.removeEventListener("keydown", onKey, true); back.remove(); resolve(v); };
+    const onKey = (e) => {
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); done(null); }
+      else if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); done(input.value); }
+    };
+    document.addEventListener("keydown", onKey, true);
+    cancel.addEventListener("click", () => done(null));
+    ok.addEventListener("click", () => done(input.value));
+    input.focus();
+  });
+}
+
+// Varios campos pedidos pelo servidor (codigo de 2FA etc.). Resolve a lista de respostas ou null.
+function promptsDialog(title, instructions, prompts) {
+  return new Promise((resolve) => {
+    const back = document.createElement("div");
+    back.className = "modal-back";
+    const box = document.createElement("form");
+    box.className = "modal";
+    const h = document.createElement("h3");
+    h.textContent = title;
+    box.appendChild(h);
+    if (instructions) {
+      const p = document.createElement("p");
+      p.textContent = instructions;
+      box.appendChild(p);
+    }
+    const inputs = prompts.map((pr) => {
+      const label = document.createElement("label");
+      label.className = "field";
+      const input = document.createElement("input");
+      input.type = pr.echo ? "text" : "password";
+      input.autocomplete = "off";
+      label.append(pr.prompt, input);
+      box.appendChild(label);
+      return input;
+    });
+    const btns = document.createElement("div");
+    btns.className = "modal-btns";
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.textContent = "Cancelar";
+    const ok = document.createElement("button");
+    ok.type = "submit";
+    ok.className = "primary";
+    ok.textContent = "Enviar";
+    btns.append(cancel, ok);
+    box.appendChild(btns);
+    back.appendChild(box);
+    document.body.appendChild(back);
+    const done = (v) => { document.removeEventListener("keydown", onKey, true); back.remove(); resolve(v); };
+    const onKey = (e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); done(null); } };
+    document.addEventListener("keydown", onKey, true);
+    cancel.addEventListener("click", () => done(null));
+    box.addEventListener("submit", (e) => { e.preventDefault(); done(inputs.map((i) => i.value)); });
+    (inputs[0] || ok).focus();
+  });
+}
+
+const vaultKey = (h) => `${h.user}@${h.host}:${h.port}`;
+async function vaultGet(h) {
+  if (!isTauri) return null;
+  try { return await invoke("vault_get", { key: vaultKey(h) }); } catch { return null; }
+}
+async function vaultSave(h, pw) {
+  try { await invoke("vault_save", { key: vaultKey(h), password: pw }); } catch (e) { msg(`Cofre: ${e}`, true); }
+}
+async function vaultDelete(h) {
+  if (!isTauri) return;
+  try { await invoke("vault_delete", { key: vaultKey(h) }); } catch { /* sem entrada */ }
+}
+if (!isTauri) $("rememberRow").style.display = "none"; // o cofre e so do desktop
+
+// ---------- snippets ----------
+let snippets = [];
+function showSidebarTab(which) {
+  const snip = which === "snips";
+  $("paneHosts").hidden = snip;
+  $("paneSnips").hidden = !snip;
+  $("tabHosts").classList.toggle("on", !snip);
+  $("tabSnips").classList.toggle("on", snip);
+}
+$("tabHosts").addEventListener("click", () => showSidebarTab("hosts"));
+$("tabSnips").addEventListener("click", () => showSidebarTab("snips"));
+
+function snippetDialog(init) {
+  return new Promise((resolve) => {
+    const back = document.createElement("div");
+    back.className = "modal-back";
+    const box = document.createElement("div");
+    box.className = "modal modal-wide";
+    const h = document.createElement("h3");
+    h.textContent = init ? "Editar snippet" : "Novo snippet";
+    const mk = (labelText, el) => {
+      const l = document.createElement("label");
+      l.className = "field";
+      l.append(labelText, el);
+      return l;
+    };
+    const name = document.createElement("input");
+    name.value = init ? init.name : "";
+    name.maxLength = 60;
+    const cmd = document.createElement("textarea");
+    cmd.value = init ? init.command : "";
+    cmd.spellcheck = false;
+    const enter = document.createElement("input");
+    enter.type = "checkbox";
+    enter.checked = init ? init.auto_enter : false;
+    const chk = document.createElement("label");
+    chk.className = "chk";
+    chk.append(enter, " Executar ao clicar (envia Enter)");
+    chk.style.marginBottom = "14px";
+    const btns = document.createElement("div");
+    btns.className = "modal-btns";
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.textContent = "Cancelar";
+    const ok = document.createElement("button");
+    ok.type = "button";
+    ok.className = "primary";
+    ok.textContent = "Salvar";
+    btns.append(cancel, ok);
+    box.append(h, mk("Nome", name), mk("Comando", cmd), chk, btns);
+    back.appendChild(box);
+    document.body.appendChild(back);
+    const done = (v) => { document.removeEventListener("keydown", onKey, true); back.remove(); resolve(v); };
+    const onKey = (e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); done(null); } };
+    document.addEventListener("keydown", onKey, true);
+    cancel.addEventListener("click", () => done(null));
+    ok.addEventListener("click", () => {
+      if (!name.value.trim() || !cmd.value) return;
+      done({ name: name.value.trim(), command: cmd.value, auto_enter: enter.checked });
+    });
+    name.focus();
+  });
+}
+
+function renderSnippets() {
+  const ul = $("snips");
+  ul.replaceChildren();
+  if (!snippets.length) {
+    const li = document.createElement("li");
+    li.className = "empty";
+    li.textContent = "Nenhum snippet. Salve comandos que você repete.";
+    ul.appendChild(li);
+    return;
+  }
+  for (const sn of snippets) {
+    const li = document.createElement("li");
+    const info = document.createElement("div");
+    info.className = "sn-info";
+    const n = document.createElement("div");
+    n.className = "sn-name";
+    n.textContent = sn.name;
+    const c = document.createElement("small");
+    c.textContent = sn.command.split("\n")[0];
+    info.append(n, c);
+    const edit = document.createElement("button");
+    edit.type = "button";
+    edit.textContent = "\u270E";
+    edit.title = "Editar";
+    const del = document.createElement("button");
+    del.type = "button";
+    del.textContent = "\u2715";
+    del.title = "Excluir";
+    li.append(info, edit, del);
+    li.title = sn.auto_enter ? "Clique para executar na sessão ativa" : "Clique para digitar na sessão ativa";
+    li.addEventListener("click", () => runSnippet(sn));
+    edit.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const r = await snippetDialog(sn);
+      if (!r) return;
+      try {
+        snippets = await invoke("save_snippet", { snippet: r });
+        if (r.name !== sn.name) snippets = await invoke("delete_snippet", { name: sn.name });
+        renderSnippets();
+      } catch (err) { statusNote(String(err)); }
+    });
+    del.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      if (!(await confirmDialog("Excluir snippet", `Excluir "${sn.name}"?`, "Excluir", true))) return;
+      try { snippets = await invoke("delete_snippet", { name: sn.name }); renderSnippets(); } catch (err) { statusNote(String(err)); }
+    });
+    ul.appendChild(li);
+  }
+}
+
+function runSnippet(sn) {
+  const t = activeTab;
+  if (!t || t.closed || t.id === null) return statusNote("Abra uma sessão para usar o snippet.");
+  const text = sn.command.replace(/\r?\n/g, "\r") + (sn.auto_enter ? "\r" : "");
+  sendTo(t, Array.from(encoder.encode(text)));
+  t.term.focus();
+}
+
+$("newSnip").addEventListener("click", async () => {
+  const r = await snippetDialog(null);
+  if (!r) return;
+  try { snippets = await invoke("save_snippet", { snippet: r }); renderSnippets(); } catch (err) { statusNote(String(err)); }
+});
+invoke("list_snippets").then((l) => { snippets = l; renderSnippets(); }).catch(() => renderSnippets());
+
+// ---------- busca no terminal ----------
+const searchbar = document.createElement("div");
+searchbar.id = "searchbar";
+const sInput = document.createElement("input");
+sInput.placeholder = "Buscar no terminal…";
+const sPrev = document.createElement("button");
+sPrev.type = "button";
+sPrev.textContent = "\u2191";
+sPrev.title = "Anterior (Shift+Enter)";
+const sNext = document.createElement("button");
+sNext.type = "button";
+sNext.textContent = "\u2193";
+sNext.title = "Próximo (Enter)";
+const sClose = document.createElement("button");
+sClose.type = "button";
+sClose.textContent = "\u2715";
+searchbar.append(sInput, sPrev, sNext, sClose);
+$("stage").appendChild(searchbar);
+const doFind = (back) => {
+  if (!activeTab || !sInput.value) return;
+  if (back) activeTab.search.findPrevious(sInput.value); else activeTab.search.findNext(sInput.value);
+};
+function openSearch() {
+  if (!activeTab) return;
+  searchbar.style.display = "flex";
+  sInput.focus();
+  sInput.select();
+}
+function closeSearch() {
+  searchbar.style.display = "none";
+  if (activeTab) activeTab.term.focus();
+}
+sInput.addEventListener("input", () => doFind(false));
+sInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); doFind(e.shiftKey); }
+  else if (e.key === "Escape") { e.preventDefault(); closeSearch(); }
+});
+sPrev.addEventListener("click", () => doFind(true));
+sNext.addEventListener("click", () => doFind(false));
+sClose.addEventListener("click", closeSearch);
+
+// ---------- terminal local e registro de sessao ----------
+async function openLocal(shell, label) {
+  await eventsReady;
+  const tab = createTab(label);
+  tab.local = true;
+  try {
+    tab.id = await invoke("local_open", { shell, cols: tab.term.cols, rows: tab.term.rows });
+    tabsById.set(tab.id, tab);
+    for (const chunk of pending.get(tab.id) || []) tab.term.write(chunk);
+    pending.delete(tab.id);
+    renderTabs();
+  } catch (err) {
+    removeTab(tab);
+    activate(null);
+    msg(`${label}: ${err}`, true);
+  }
+}
+
+async function toggleLog() {
+  const tab = activeTab;
+  if (!tab || tab.closed || tab.id === null) return statusNote("Abra uma sessão para registrar.");
+  try {
+    if (tab.logging) {
+      await invoke("log_stop", { id: tab.id });
+      tab.logging = false;
+      tab.logPath = null;
+      statusNote("Registro encerrado.");
+    } else {
+      const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-");
+      const safe = tab.title.replace(/[^\w.-]+/g, "_");
+      const path = await save({ defaultPath: `acessh-${safe}-${stamp}.log`, title: "Registrar sessão em arquivo" });
+      if (!path) return;
+      await invoke("log_start", { id: tab.id, path, title: tab.title });
+      tab.logging = true;
+      tab.logPath = path;
+      statusNote("Registrando a sessão (texto sem cores).");
+    }
+    renderTabs();
+  } catch (e) { statusNote(String(e)); }
+}
+
+// ---------- broadcast, temas, tuneis, exportar ----------
+async function toggleBroadcast() {
+  if (!broadcast) {
+    const live = tabs.filter((t) => !t.closed).length;
+    if (live < 2) return statusNote("Broadcast precisa de pelo menos 2 sessões ativas.");
+    const ok = await confirmDialog("Enviar para todas as abas", `Tudo que você digitar será enviado para as ${live} sessões ativas ao mesmo tempo. Use com cuidado.`, "Ativar", true);
+    if (!ok) return;
+  }
+  broadcast = !broadcast;
+  updateStatus();
+}
+
+function setTheme(name) {
+  themeName = name;
+  try { localStorage.setItem(THEME_KEY, name); } catch { /* sem storage */ }
+  for (const t of tabs) t.term.options.theme = currentTheme();
+}
+
+async function exportHosts() {
+  const text = JSON.stringify(hosts, null, 2);
+  try {
+    if (isTauri) {
+      const path = await save({ defaultPath: "acessh-servidores.json", title: "Exportar servidores" });
+      if (!path) return;
+      await invoke("save_text_file", { path, content: text });
+      msg(`Exportado (sem senhas): ${path}`);
+    } else {
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([text], { type: "application/json" }));
+      a.download = "acessh-servidores.json";
+      a.click();
+      URL.revokeObjectURL(a.href);
+    }
+  } catch (e) { msg(String(e), true); }
+}
+
+function showTunnels() {
+  const tab = activeTab;
+  if (!tab || tab.closed || tab.local || tab.id === null) return statusNote("Túneis precisam de uma sessão SSH.");
+  infoDialog((box) => {
+    box.classList.add("modal-wide");
+    const h = document.createElement("h3");
+    h.textContent = `Túneis de porta — ${tab.title}`;
+    const hint = document.createElement("p");
+    hint.textContent = "Abre uma porta neste computador (127.0.0.1) que leva ao destino, passando pelo servidor.";
+    const list = document.createElement("div");
+    const add = document.createElement("div");
+    add.className = "tun-add";
+    const lp = Object.assign(document.createElement("input"), { placeholder: "Local", type: "number" });
+    const rh = Object.assign(document.createElement("input"), { placeholder: "Destino (ex.: localhost)", value: "localhost" });
+    const rp = Object.assign(document.createElement("input"), { placeholder: "Porta", type: "number" });
+    const go = document.createElement("button");
+    go.type = "button";
+    go.className = "primary";
+    go.textContent = "Abrir";
+    add.append(lp, rh, rp, go);
+    const err = document.createElement("p");
+    err.style.color = "var(--danger)";
+    const refresh = async () => {
+      list.replaceChildren();
+      const items = await invoke("tunnel_list", { id: tab.id });
+      if (!items.length) list.textContent = "Nenhum túnel aberto.";
+      for (const t of items) {
+        const row = document.createElement("div");
+        row.className = "tun-row";
+        const label = document.createElement("span");
+        label.textContent = `127.0.0.1:${t.local_port} \u2192 ${t.remote_host}:${t.remote_port}`;
+        const stop = document.createElement("button");
+        stop.type = "button";
+        stop.textContent = "Fechar";
+        stop.addEventListener("click", async () => { await invoke("tunnel_stop", { id: tab.id, tunnelId: t.id }); refresh(); });
+        row.append(label, stop);
+        list.appendChild(row);
+      }
+    };
+    go.addEventListener("click", async () => {
+      err.textContent = "";
+      try {
+        await invoke("tunnel_start", { id: tab.id, localPort: Number(lp.value), remoteHost: rh.value, remotePort: Number(rp.value) });
+        lp.value = ""; rp.value = "";
+        refresh();
+      } catch (e) { err.textContent = String(e); }
+    });
+    box.append(h, hint, list, add, err);
+    refresh();
+  });
+}
+
+// ---------- tela inicial: recentes, resumo, atalhos e dicas ----------
+const RECENT_KEY = "acessh.recent";
+function loadRecent() {
+  try { return JSON.parse(localStorage.getItem(RECENT_KEY) || "[]"); } catch { return []; }
+}
+function addRecent(h) {
+  try {
+    // Guarda so dados do servidor (nunca senhas), os 6 mais recentes.
+    const entry = { name: h.name, host: h.host, port: h.port, user: h.user, key_path: h.key_path, group: h.group, jump: h.jump, ts: Date.now() };
+    const list = [entry, ...loadRecent().filter((r) => r.name !== h.name)].slice(0, 6);
+    localStorage.setItem(RECENT_KEY, JSON.stringify(list));
+  } catch { /* sem storage */ }
+  renderHome();
+}
+
+function ago(ts) {
+  const m = Math.floor((Date.now() - ts) / 60000);
+  if (m < 1) return "agora";
+  if (m < 60) return `há ${m} min`;
+  const hr = Math.floor(m / 60);
+  if (hr < 24) return `há ${hr} h`;
+  return `há ${Math.floor(hr / 24)} d`;
+}
+
+const TIPS = [
+  "Arraste arquivos ou pastas do Windows para a aba: eles vão para a pasta atual do SFTP.",
+  "Clique no nome de um arquivo no painel SFTP para abrir e editar direto no servidor.",
+  "Ctrl+Shift+K busca texto na saída do terminal.",
+  "Deixe a senha e a chave vazias para tentar o ssh-agent automaticamente.",
+  "Use o campo \"Via servidor intermediário\" para chegar a servidores atrás de um bastion.",
+  "Snippets guardam comandos que você repete. Marque \"Executar ao clicar\" para enviar com Enter.",
+  "Em Exibir, divida a tela para ver duas sessões lado a lado.",
+  "Exporte sua lista em Arquivo → Exportar servidores para levar a outra máquina (sem senhas).",
+  "O botão direito no terminal copia a seleção ou, sem seleção, cola.",
+  "Se a conexão cair, o AceSSH reconecta sozinho; desligue em Exibir se preferir.",
+];
+let tipIndex = Math.floor(Math.random() * TIPS.length);
+
+function renderHome() {
+  // Recentes
+  const ul = $("recent");
+  ul.replaceChildren();
+  const recent = loadRecent();
+  if (!recent.length) {
+    const li = document.createElement("li");
+    li.className = "empty";
+    li.textContent = "Nenhuma conexão ainda. Suas últimas sessões aparecem aqui.";
+    ul.appendChild(li);
+  }
+  for (const r of recent) {
+    const li = document.createElement("li");
+    const av = document.createElement("span");
+    av.className = "avatar";
+    av.textContent = (r.name.trim()[0] || "?").toUpperCase();
+    const info = document.createElement("div");
+    info.className = "li-info";
+    const name = document.createElement("div");
+    name.className = "li-name";
+    name.textContent = r.name;
+    const small = document.createElement("small");
+    small.textContent = `${r.user}@${r.host}:${r.port}`;
+    info.append(name, small);
+    const when = document.createElement("span");
+    when.className = "when";
+    when.textContent = ago(r.ts);
+    li.append(av, info, when);
+    li.title = "Clique para preencher; duplo clique para conectar";
+    const fill = () => {
+      const saved = hosts.find((h) => h.name === r.name);
+      selectHost(saved || { ...r, key_path: r.key_path || null });
+      $("password").focus();
+    };
+    li.addEventListener("click", fill);
+    li.addEventListener("dblclick", () => { fill(); form.requestSubmit(); });
+    ul.appendChild(li);
+  }
+
+  // Resumo
+  const sum = $("summary");
+  sum.replaceChildren();
+  const live = tabs.filter((t) => !t.closed).length;
+  const rows = [
+    ["Servidores salvos", hosts.length],
+    ["Snippets", snippets.length],
+    ["Sessões ativas", live],
+    ["Tema do terminal", THEMES[themeName].label],
+    ["Reconexão automática", autoReconnect ? "ligada" : "desligada"],
+    ["Versão", appVersion ? `v${appVersion}` : "—"],
+  ];
+  for (const [k, v] of rows) {
+    const dt = document.createElement("dt");
+    dt.textContent = k;
+    const dd = document.createElement("dd");
+    dd.textContent = String(v);
+    sum.append(dt, dd);
+  }
+
+  // Atalhos
+  const keys = $("homeKeys");
+  keys.replaceChildren();
+  for (const [k, d] of SHORTCUTS.slice(0, 4)) {
+    const kbd = document.createElement("kbd");
+    kbd.textContent = k;
+    const span = document.createElement("span");
+    span.textContent = d;
+    keys.append(kbd, span);
+  }
+  $("tip").textContent = TIPS[tipIndex];
+}
+$("nextTip").addEventListener("click", () => { tipIndex = (tipIndex + 1) % TIPS.length; $("tip").textContent = TIPS[tipIndex]; });
+$("homeImport").addEventListener("click", () => $("file").click());
+if (isTauri) $("homeLocal").addEventListener("click", () => openLocal("powershell", "PowerShell"));
+else $("homeLocal").style.display = "none"; // terminal local so no desktop
+setInterval(() => { // troca a dica e atualiza "ha X min" enquanto a tela inicial esta visivel
+  if (!activeTab) { tipIndex = (tipIndex + 1) % TIPS.length; renderHome(); }
+}, 15000);
+
+// ---------- menu e atalhos ----------
+// Em janelas estreitas a barra lateral comeca recolhida (o menu Exibir a abre).
+const narrowMq = window.matchMedia("(max-width: 820px)");
+const applyNarrow = () => {
+  document.body.classList.toggle("no-sidebar", narrowMq.matches);
+  requestAnimationFrame(() => { if (activeTab) activeTab.fit.fit(); });
+};
+narrowMq.addEventListener("change", applyNarrow);
+applyNarrow();
+
+function toggleSidebar() { document.body.classList.toggle("no-sidebar"); requestAnimationFrame(() => activeTab && activeTab.fit.fit()); }
+function toggleActiveFiles() { if (activeTab && !activeTab.closed && !activeTab.local) toggleFiles(activeTab); }
+function zoomTerm(delta) {
+  termFont = delta === 0 ? 14 : Math.min(28, Math.max(9, termFont + delta));
+  try { localStorage.setItem(FONT_KEY, String(termFont)); } catch { /* sem storage */ }
+  for (const t of tabs) t.term.options.fontSize = termFont;
+  if (activeTab) activeTab.fit.fit();
+}
+
+const SHORTCUTS = [
+  ["Ctrl+Shift+N", "Nova conexão"],
+  ["Ctrl+Shift+F", "Mostrar/ocultar painel de arquivos"],
+  ["Ctrl+Shift+B", "Mostrar/ocultar barra lateral"],
+  ["Ctrl+Shift+K", "Buscar no terminal"],
+  ["Ctrl+C / Ctrl+Shift+C", "Copiar seleção (Ctrl+C só com texto selecionado)"],
+  ["Ctrl+V / Ctrl+Shift+V", "Colar"],
+  ["Botão direito", "Copiar seleção, ou colar se nada estiver selecionado"],
+  ["Ctrl+S", "Salvar (no editor de arquivos)"],
+  ["Esc", "Fechar janela ou editor"],
+];
+
+const MENUS = [
+  { label: "Arquivo", items: [
+    { label: "Nova conexão", hint: "Ctrl+Shift+N", run: newConnection },
+    { label: "Importar servidores…", run: () => $("file").click() },
+    { label: "Exportar servidores…", run: exportHosts },
+    ...(isTauri ? [
+      "-",
+      { label: "Novo terminal local: PowerShell", run: () => openLocal("powershell", "PowerShell") },
+      { label: "Novo terminal local: Prompt de Comando", run: () => openLocal("cmd", "CMD") },
+      { label: "Novo terminal local: WSL", run: () => openLocal("wsl", "WSL") },
+      "-",
+      { label: "Sair", run: () => getCurrentWindow().close() },
+    ] : []),
+  ] },
+  { label: "Exibir", items: [
+    { label: "Barra lateral", hint: "Ctrl+Shift+B", run: toggleSidebar },
+    { label: "Painel de arquivos (SFTP)", hint: "Ctrl+Shift+F", run: toggleActiveFiles },
+    { label: "Buscar no terminal", hint: "Ctrl+Shift+K", run: openSearch },
+    { label: "Dividir a tela (duas sessões)", run: toggleSplit },
+    { label: "Enviar para todas as abas (broadcast)", run: toggleBroadcast },
+    { label: "Ligar/desligar reconexão automática", run: toggleAutoReconnect },
+    ...(isTauri ? [{ label: "Túneis de porta…", run: showTunnels }, { label: "Registrar sessão em arquivo (liga/desliga)", run: toggleLog }] : []),
+    "-",
+    ...Object.entries(THEMES).map(([key, t]) => ({ label: `Tema: ${t.label}`, run: () => setTheme(key) })),
+    "-",
+    { label: "Aumentar fonte do terminal", run: () => zoomTerm(1) },
+    { label: "Diminuir fonte do terminal", run: () => zoomTerm(-1) },
+    { label: "Tamanho padrão da fonte", run: () => zoomTerm(0) },
+  ] },
+  { label: "Ajuda", items: [
+    { label: "Atalhos de teclado", run: showShortcuts },
+    { label: "Sobre o AceSSH", run: showAbout },
+  ] },
+];
+
+function buildMenubar() {
+  const bar = $("menubar");
+  const brand = document.createElement("div");
+  brand.className = "brand";
+  const logo = document.createElement("img");
+  logo.src = "/logo.svg";
+  logo.alt = "";
+  const brandText = document.createElement("span");
+  brandText.textContent = "AceSSH";
+  brand.append(logo, brandText);
+  bar.appendChild(brand);
+  const menus = [];
+  const closeAll = () => menus.forEach((m) => m.classList.remove("open"));
+  for (const m of MENUS) {
+    const wrap = document.createElement("div");
+    wrap.className = "menu";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = m.label;
+    const panel = document.createElement("div");
+    panel.className = "menu-panel";
+    for (const it of m.items) {
+      if (it === "-") {
+        const sep = document.createElement("div");
+        sep.className = "menu-sep";
+        panel.appendChild(sep);
+        continue;
+      }
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "menu-item";
+      const l = document.createElement("span");
+      l.textContent = it.label;
+      b.appendChild(l);
+      if (it.hint) {
+        const hint = document.createElement("span");
+        hint.className = "hint";
+        hint.textContent = it.hint;
+        b.appendChild(hint);
+      }
+      b.addEventListener("click", () => { closeAll(); it.run(); });
+      panel.appendChild(b);
+    }
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const was = wrap.classList.contains("open");
+      closeAll();
+      if (!was) wrap.classList.add("open");
+    });
+    btn.addEventListener("mouseenter", () => { // com um menu aberto, passar o mouse troca de menu
+      if (menus.some((x) => x.classList.contains("open"))) { closeAll(); wrap.classList.add("open"); }
+    });
+    wrap.append(btn, panel);
+    bar.appendChild(wrap);
+    menus.push(wrap);
+  }
+  document.addEventListener("click", closeAll);
+  window.addEventListener("blur", closeAll);
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeAll(); });
+}
+buildMenubar();
+
+window.addEventListener("keydown", (e) => {
+  if (!(e.ctrlKey && e.shiftKey)) return;
+  const k = e.key.toLowerCase();
+  const action = { n: newConnection, f: toggleActiveFiles, b: toggleSidebar, k: openSearch }[k];
+  if (action) { e.preventDefault(); e.stopPropagation(); action(); }
+}, true);
+
+invoke("app_info").then((v) => { appVersion = v; updateStatus(); renderHome(); }).catch(() => {});
+
+// ---------- abas persistentes (so a lista de servidores, nunca senhas) ----------
+const TABS_KEY = "acessh.tabs";
+
+function persistTabs() {
+  try {
+    const open = tabs.filter((t) => !t.local && (!t.closed || t.reconnecting)).map((t) => t.host);
+    localStorage.setItem(TABS_KEY, JSON.stringify(open));
+  } catch { /* sem storage */ }
+}
+
+async function jumpArgs(h) {
+  if (!h.jump) return null;
+  const j = hosts.find((x) => x.name === h.jump);
+  if (!j) throw new Error(`o servidor intermediário "${h.jump}" não está salvo`);
+  let pw = await vaultGet(j);
+  if (!j.key_path && !pw) {
+    pw = await inputDialog("Servidor intermediário", `Senha de ${j.user}@${j.host} (deixe vazio para tentar o ssh-agent):`, { password: true, okText: "Continuar" });
+    if (pw === null) throw new Error("conexão cancelada");
+  }
+  return { host: j.host, port: j.port, user: j.user, key_path: j.key_path, password: pw || null };
+}
+
+async function connectArgs(tab) {
+  const h = tab.host;
+  return {
+    host: h.host,
+    port: h.port,
+    user: h.user,
+    key_path: h.key_path,
+    password: tab.pw || null,
+    cols: tab.term.cols,
+    rows: tab.term.rows,
+    jump: await jumpArgs(h),
+  };
+}
+
+// ---------- reconexao automatica ----------
+const RECONNECT_KEY = "acessh.reconnect";
+let autoReconnect = true;
+try { autoReconnect = localStorage.getItem(RECONNECT_KEY) !== "off"; } catch { /* sem storage */ }
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function toggleAutoReconnect() {
+  autoReconnect = !autoReconnect;
+  try { localStorage.setItem(RECONNECT_KEY, autoReconnect ? "on" : "off"); } catch { /* sem storage */ }
+  statusNote(`Reconexão automática ${autoReconnect ? "ligada" : "desligada"}.`);
+}
+
+async function reconnectTab(tab, oldId) {
+  tab.reconnecting = true;
+  tabsById.delete(oldId);
+  invoke("ssh_close", { id: oldId }).catch(() => {});
+  const delays = [2, 5, 10, 20, 30];
+  for (let i = 0; i < delays.length; i++) {
+    if (!tabs.includes(tab)) return; // aba fechada pelo usuario
+    tab.term.write(`\r\n\x1b[33m[conexão perdida — reconectando em ${delays[i]}s (${i + 1}/${delays.length})]\x1b[0m`);
+    await sleep(delays[i] * 1000);
+    if (!tabs.includes(tab)) return;
+    try {
+      const id = await invoke("ssh_connect", { args: await connectArgs(tab) });
+      tab.id = id;
+      tabsById.set(id, tab);
+      tab.closed = false;
+      tab.reconnecting = false;
+      for (const chunk of pending.get(id) || []) tab.term.write(chunk);
+      pending.delete(id);
+      if (tab.logPath) invoke("log_start", { id, path: tab.logPath, title: tab.title }).catch(() => { tab.logging = false; });
+      tab.term.write("\r\n\x1b[32m[reconectado]\x1b[0m\r\n");
+      renderTabs();
+      persistTabs();
+      return;
+    } catch (err) {
+      const m = String(err);
+      tab.term.write(`\r\n\x1b[31m[falhou: ${m}]\x1b[0m`);
+      // Erros que repetir nao resolve: cancelamento, chave alterada, credenciais.
+      if (/cancelad|MUDOU|não foi confirmada|incorret|recusadas|não encontrado/i.test(m)) break;
+    }
+  }
+  tab.reconnecting = false;
+  tab.term.write("\r\n\x1b[33m[não foi possível reconectar — feche a aba]\x1b[0m\r\n");
+  renderTabs();
+}
+
+async function openConnection(h, password) {
+  await eventsReady;
+  const tab = createTab(h.name);
+  tab.host = h;
+  tab.pw = password || null; // so em memoria, para reconectar; some ao fechar a aba
+  try {
+    const id = await invoke("ssh_connect", { args: await connectArgs(tab) });
+    tab.id = id;
+    tabsById.set(id, tab);
+    for (const chunk of pending.get(id) || []) tab.term.write(chunk);
+    pending.delete(id);
+    persistTabs();
+    addRecent(h);
+    return true;
+  } catch (err) {
+    removeTab(tab);
+    activate(null);
+    msg(`${h.name}: ${err}`, true);
+    return false;
+  }
+}
+
+form.addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const h = currentHost();
+  if (!h.host || !h.user) return msg("Informe servidor e usuário.", true);
+  msg("Conectando...");
+  let pw = $("password").value;
+  const remember = $("remember").checked;
+  if (!pw && remember) pw = (await vaultGet(h)) || ""; // usa a senha do cofre
+  if (await openConnection(h, pw)) {
+    if (isTauri) {
+      if (remember && $("password").value) vaultSave(h, $("password").value);
+      else if (!remember) vaultDelete(h);
+    }
+    $("password").value = "";
+    msg("");
+  }
+});
+
+// Ao abrir o app, reconecta as abas que estavam abertas e usam chave (sem senha).
+async function restoreTabs() {
+  let saved = [];
+  try { saved = JSON.parse(localStorage.getItem(TABS_KEY) || "[]"); } catch { /* ignora */ }
+  const needPassword = [];
+  for (const h of saved) {
+    if (!h || !h.host || !h.user) continue;
+    if (h.key_path) await openConnection(h, null);
+    else needPassword.push(h.name);
+  }
+  if (needPassword.length) {
+    msg(`Reabra manualmente (pedem senha): ${needPassword.join(", ")}`);
+  }
+}
+
+loadHosts().then(restoreTabs);
+// Primeira pintura da barra de status e da tela inicial (depois de todas as declaracoes acima).
+updateStatus();
+renderHome();

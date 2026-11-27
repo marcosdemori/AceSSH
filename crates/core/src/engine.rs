@@ -1,0 +1,723 @@
+//! Motor compartilhado: sessoes SSH, SFTP e servidores salvos.
+//! O app desktop (Tauri) e o servidor web usam exatamente este codigo.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{oneshot, Mutex};
+
+use crate::hosts::{self, SavedHost};
+use crate::logsink::LogSink;
+use crate::snippets::{self, Snippet};
+use crate::sftp::{FileEntry, Sftp, TextFile};
+use crate::ssh::{
+    Asks, HostKeyAsk, HostKeyPolicy, KbdAsk, KbdPrompt, PassphraseAsk, ShellEvent, ShellWriter, SshSession,
+};
+use crate::{Auth, HostConfig};
+
+/// Base64 (RFC 4648) sem dependencias: a saida do terminal viaja como texto, bem mais
+/// leve para a interface do que uma lista JSON de numeros.
+pub fn b64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        out.push(T[(n >> 18 & 63) as usize] as char);
+        out.push(T[(n >> 12 & 63) as usize] as char);
+        out.push(if c.len() > 1 { T[(n >> 6 & 63) as usize] as char } else { '=' });
+        out.push(if c.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn ser_b64<S: serde::Serializer>(d: &[u8], s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&b64(d))
+}
+
+/// Eventos que o motor empurra para a interface.
+/// Serializa como `{"event":"ssh-output","payload":{...}}`.
+#[derive(Clone, Serialize)]
+#[serde(tag = "event", content = "payload", rename_all = "kebab-case")]
+pub enum Event {
+    SshOutput {
+        id: u32,
+        #[serde(serialize_with = "ser_b64")]
+        data: Vec<u8>,
+    },
+    /// `lost` = a conexao caiu (candidata a reconexao); `false` = o shell terminou (ex.: `exit`).
+    SshClosed { id: u32, lost: bool },
+    /// Servidor novo: a interface deve perguntar e responder com `answer_host_key`.
+    HostKeyPrompt { prompt_id: u32, host: String, fingerprint: String },
+    /// Chave privada protegida: a interface pede a senha e responde com `answer_passphrase`.
+    PassphrasePrompt { prompt_id: u32, key_path: String },
+    /// Autenticacao por codigo (2FA): a interface mostra os campos e responde com `answer_kbd`.
+    KbdPrompt { prompt_id: u32, name: String, instructions: String, prompts: Vec<KbdPrompt> },
+    SftpProgress { id: u32, name: String, done: u64, total: u64, transfer_id: u32 },
+}
+
+pub type Emit = Arc<dyn Fn(Event) + Send + Sync>;
+
+/// Servidor intermediario (jump host) para a conexao.
+#[derive(Deserialize)]
+pub struct JumpArgs {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub key_path: Option<String>,
+    pub password: Option<String>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct TunnelInfo {
+    pub id: u32,
+    pub local_port: u16,
+    pub remote_host: String,
+    pub remote_port: u16,
+}
+
+#[derive(Deserialize)]
+pub struct ConnectArgs {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub key_path: Option<String>,
+    pub password: Option<String>,
+    pub cols: u32,
+    pub rows: u32,
+    #[serde(default)]
+    pub jump: Option<JumpArgs>,
+}
+
+#[derive(Serialize)]
+pub struct Listing {
+    pub path: String,
+    pub entries: Vec<FileEntry>,
+}
+
+#[derive(Serialize)]
+pub struct ImportSummary {
+    pub imported: usize,
+    pub skipped: usize,
+    pub hosts: Vec<SavedHost>,
+}
+
+struct Conn {
+    session: SshSession,
+    writer: ShellWriter,
+}
+
+pub struct Engine {
+    dir: PathBuf,
+    emit: Emit,
+    next_id: AtomicU32,
+    next_prompt: AtomicU32,
+    prompts: std::sync::Mutex<HashMap<u32, oneshot::Sender<bool>>>,
+    pass_prompts: std::sync::Mutex<HashMap<u32, oneshot::Sender<Option<String>>>>,
+    kbd_prompts: std::sync::Mutex<HashMap<u32, oneshot::Sender<Option<Vec<String>>>>>,
+    /// Tuneis de porta por sessao.
+    tunnels: std::sync::Mutex<HashMap<u32, Vec<(TunnelInfo, tokio::task::JoinHandle<()>)>>>,
+    next_tunnel: AtomicU32,
+    /// Registro de sessao em arquivo, por sessao.
+    logs: std::sync::Mutex<HashMap<u32, LogSink>>,
+    /// Bandeiras de cancelamento das transferencias em andamento (por id da interface).
+    transfers: std::sync::Mutex<HashMap<u32, Arc<AtomicBool>>>,
+    conns: Mutex<HashMap<u32, Conn>>,
+    /// Canal SFTP por sessao, aberto sob demanda. O `Arc` evita segurar o
+    /// lock da conexao durante transferencias (o terminal continua livre).
+    sftps: Mutex<HashMap<u32, Arc<Sftp>>>,
+}
+
+fn s<E: std::fmt::Display>(e: E) -> String {
+    e.to_string()
+}
+
+pub fn join_remote(dir: &str, name: &str) -> String {
+    if dir.ends_with('/') {
+        format!("{dir}{name}")
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+impl Engine {
+    /// `dir` guarda hosts.json e known_hosts.
+    pub fn new(dir: PathBuf, emit: Emit) -> Arc<Self> {
+        Arc::new(Self {
+            dir,
+            emit,
+            next_id: AtomicU32::new(0),
+            next_prompt: AtomicU32::new(0),
+            prompts: std::sync::Mutex::new(HashMap::new()),
+            pass_prompts: std::sync::Mutex::new(HashMap::new()),
+            kbd_prompts: std::sync::Mutex::new(HashMap::new()),
+            tunnels: std::sync::Mutex::new(HashMap::new()),
+            next_tunnel: AtomicU32::new(0),
+            logs: std::sync::Mutex::new(HashMap::new()),
+            transfers: std::sync::Mutex::new(HashMap::new()),
+            conns: Mutex::new(HashMap::new()),
+            sftps: Mutex::new(HashMap::new()),
+        })
+    }
+
+    // ---------- servidores salvos ----------
+    fn hosts_path(&self) -> PathBuf {
+        self.dir.join("hosts.json")
+    }
+
+    pub fn list_hosts(&self) -> Vec<SavedHost> {
+        hosts::load(&self.hosts_path())
+    }
+
+    pub fn save_host(&self, host: SavedHost) -> Result<Vec<SavedHost>, String> {
+        let path = self.hosts_path();
+        let mut list = hosts::load(&path);
+        hosts::upsert(&mut list, host);
+        hosts::save(&path, &list).map_err(s)?;
+        Ok(list)
+    }
+
+    pub fn delete_host(&self, name: &str) -> Result<Vec<SavedHost>, String> {
+        let path = self.hosts_path();
+        let mut list = hosts::load(&path);
+        list.retain(|h| h.name != name);
+        hosts::save(&path, &list).map_err(s)?;
+        Ok(list)
+    }
+
+    /// Importa de: backup JSON do AceSSH, exportacao do MobaXterm ou `~/.ssh/config`.
+    pub fn import_mobaxterm(&self, text: &str) -> Result<ImportSummary, String> {
+        let path = self.hosts_path();
+        let parsed = match serde_json::from_str::<Vec<SavedHost>>(text.trim_start_matches('\u{feff}')) {
+            Ok(hosts) => hosts::ImportResult { hosts, skipped: 0 },
+            Err(_) => {
+                let m = hosts::parse_mobaxterm(text);
+                if m.hosts.is_empty() { hosts::parse_ssh_config(text) } else { m }
+            }
+        };
+        let mut list = hosts::load(&path);
+        let imported = parsed.hosts.len();
+        for h in parsed.hosts {
+            hosts::upsert(&mut list, h);
+        }
+        hosts::save(&path, &list).map_err(s)?;
+        Ok(ImportSummary { imported, skipped: parsed.skipped, hosts: list })
+    }
+
+    // ---------- SSH ----------
+    fn host_key_ask(self: &Arc<Self>) -> HostKeyAsk {
+        let me = self.clone();
+        HostKeyAsk(Arc::new(move |p| {
+            let me = me.clone();
+            Box::pin(async move {
+                let prompt_id = me.next_prompt.fetch_add(1, Ordering::Relaxed) + 1;
+                let (tx, rx) = oneshot::channel();
+                me.prompts.lock().unwrap().insert(prompt_id, tx);
+                (me.emit)(Event::HostKeyPrompt {
+                    prompt_id,
+                    host: p.host,
+                    fingerprint: p.fingerprint,
+                });
+                // Sem resposta em 2 minutos, recusa.
+                let ans = tokio::time::timeout(Duration::from_secs(120), rx).await;
+                me.prompts.lock().unwrap().remove(&prompt_id);
+                matches!(ans, Ok(Ok(true)))
+            })
+        }))
+    }
+
+    fn passphrase_ask(self: &Arc<Self>) -> PassphraseAsk {
+        let me = self.clone();
+        PassphraseAsk(Arc::new(move |key_path| {
+            let me = me.clone();
+            Box::pin(async move {
+                let prompt_id = me.next_prompt.fetch_add(1, Ordering::Relaxed) + 1;
+                let (tx, rx) = oneshot::channel();
+                me.pass_prompts.lock().unwrap().insert(prompt_id, tx);
+                (me.emit)(Event::PassphrasePrompt { prompt_id, key_path });
+                let ans = tokio::time::timeout(Duration::from_secs(120), rx).await;
+                me.pass_prompts.lock().unwrap().remove(&prompt_id);
+                ans.ok().and_then(|r| r.ok()).flatten()
+            })
+        }))
+    }
+
+    fn kbd_ask(self: &Arc<Self>) -> KbdAsk {
+        let me = self.clone();
+        KbdAsk(Arc::new(move |name, instructions, prompts| {
+            let me = me.clone();
+            Box::pin(async move {
+                let prompt_id = me.next_prompt.fetch_add(1, Ordering::Relaxed) + 1;
+                let (tx, rx) = oneshot::channel();
+                me.kbd_prompts.lock().unwrap().insert(prompt_id, tx);
+                (me.emit)(Event::KbdPrompt { prompt_id, name, instructions, prompts });
+                // Codigos de 2FA expiram rapido: 2 minutos para responder.
+                let ans = tokio::time::timeout(Duration::from_secs(120), rx).await;
+                me.kbd_prompts.lock().unwrap().remove(&prompt_id);
+                ans.ok().and_then(|r| r.ok()).flatten()
+            })
+        }))
+    }
+
+    /// Resposta do usuario aos campos de 2FA (`None` = cancelou).
+    pub fn answer_kbd(&self, prompt_id: u32, answers: Option<Vec<String>>) {
+        if let Some(tx) = self.kbd_prompts.lock().unwrap().remove(&prompt_id) {
+            let _ = tx.send(answers);
+        }
+    }
+
+    /// Conecta (opcionalmente via `jump`). Autenticacao: chave > senha > ssh-agent.
+    async fn dial(
+        self: &Arc<Self>,
+        host: String,
+        port: u16,
+        user: String,
+        key_path: Option<String>,
+        password: Option<String>,
+        jump: Option<SshSession>,
+    ) -> Result<SshSession, String> {
+        let password = password.filter(|p| !p.is_empty());
+        let auth = match key_path.filter(|p| !p.is_empty()) {
+            Some(path) => Auth::KeyFile { path },
+            None if password.is_some() => Auth::Password,
+            None => Auth::Agent,
+        };
+        let cfg = HostConfig { name: host.clone(), host, port, user, auth };
+        // Impressoes digitais dos servidores ficam na pasta de dados.
+        let policy = HostKeyPolicy::Confirm {
+            store: self.dir.join("known_hosts"),
+            ask: self.host_key_ask(),
+        };
+        let ask = Some(Asks { passphrase: self.passphrase_ask(), kbd: self.kbd_ask() });
+        match jump {
+            None => SshSession::connect(&cfg, password.as_deref(), policy, ask).await,
+            Some(j) => SshSession::connect_via(j, &cfg, password.as_deref(), policy, ask).await,
+        }
+        .map_err(s)
+    }
+
+    pub async fn connect(self: &Arc<Self>, args: ConnectArgs) -> Result<u32, String> {
+        let jump = match args.jump {
+            Some(j) => Some(
+                self.dial(j.host, j.port, j.user, j.key_path, j.password, None)
+                    .await
+                    .map_err(|e| format!("servidor intermediário: {e}"))?,
+            ),
+            None => None,
+        };
+        let session = self
+            .dial(args.host, args.port, args.user, args.key_path, args.password, jump)
+            .await?;
+        let (mut reader, writer) = session.open_shell(args.cols, args.rows).await.map_err(s)?;
+
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        self.conns.lock().await.insert(id, Conn { session, writer });
+
+        let me = self.clone();
+        tokio::spawn(async move {
+            // Agrupa a saida em blocos de ate ~8 ms / 64 KB: menos eventos para a interface
+            // quando algo imprime muito (ex.: `cat` de um arquivo grande).
+            let mut lost = true;
+            let mut buf: Vec<u8> = Vec::new();
+            let flush = |buf: &mut Vec<u8>| {
+                if buf.is_empty() {
+                    return;
+                }
+                let data = std::mem::take(buf);
+                if let Some(log) = me.logs.lock().unwrap().get_mut(&id) {
+                    log.feed(&data);
+                }
+                (me.emit)(Event::SshOutput { id, data });
+            };
+            loop {
+                let ev = if buf.is_empty() {
+                    reader.next().await
+                } else {
+                    match tokio::time::timeout(Duration::from_millis(8), reader.next()).await {
+                        Ok(e) => e,
+                        Err(_) => {
+                            flush(&mut buf);
+                            continue;
+                        }
+                    }
+                };
+                match ev {
+                    Some(ShellEvent::Output(d)) => {
+                        buf.extend_from_slice(&d);
+                        if buf.len() >= 64 * 1024 {
+                            flush(&mut buf);
+                        }
+                    }
+                    Some(ShellEvent::Exit(_)) | Some(ShellEvent::Closed) => {
+                        flush(&mut buf);
+                        lost = false;
+                        break;
+                    }
+                    None => {
+                        flush(&mut buf);
+                        break;
+                    }
+                }
+            }
+            (me.emit)(Event::SshClosed { id, lost });
+        });
+        Ok(id)
+    }
+
+    /// Resposta do usuario ao pedido de senha da chave (`None` = cancelou).
+    pub fn answer_passphrase(&self, prompt_id: u32, pass: Option<String>) {
+        if let Some(tx) = self.pass_prompts.lock().unwrap().remove(&prompt_id) {
+            let _ = tx.send(pass);
+        }
+    }
+
+    // ---------- tuneis de porta ----------
+    pub async fn tunnel_start(
+        &self,
+        id: u32,
+        local_port: u16,
+        remote_host: String,
+        remote_port: u16,
+    ) -> Result<TunnelInfo, String> {
+        if local_port == 0 || remote_port == 0 || remote_host.trim().is_empty() {
+            return Err("informe porta local, host e porta de destino".into());
+        }
+        let task = {
+            let conns = self.conns.lock().await;
+            let conn = conns.get(&id).ok_or("sessao inexistente")?;
+            conn.session
+                .start_local_forward(local_port, remote_host.trim().to_string(), remote_port)
+                .await
+                .map_err(s)?
+        };
+        let info = TunnelInfo {
+            id: self.next_tunnel.fetch_add(1, Ordering::Relaxed) + 1,
+            local_port,
+            remote_host: remote_host.trim().to_string(),
+            remote_port,
+        };
+        self.tunnels.lock().unwrap().entry(id).or_default().push((info.clone(), task));
+        Ok(info)
+    }
+
+    pub fn tunnel_list(&self, id: u32) -> Vec<TunnelInfo> {
+        self.tunnels
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|v| v.iter().map(|t| t.0.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn tunnel_stop(&self, id: u32, tunnel_id: u32) {
+        if let Some(list) = self.tunnels.lock().unwrap().get_mut(&id) {
+            list.retain(|(info, task)| {
+                if info.id == tunnel_id {
+                    task.abort();
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+
+    // ---------- snippets ----------
+    fn snippets_path(&self) -> PathBuf {
+        self.dir.join("snippets.json")
+    }
+
+    pub fn list_snippets(&self) -> Vec<Snippet> {
+        snippets::load(&self.snippets_path())
+    }
+
+    pub fn save_snippet(&self, item: Snippet) -> Result<Vec<Snippet>, String> {
+        let path = self.snippets_path();
+        let mut list = snippets::load(&path);
+        snippets::upsert(&mut list, item);
+        snippets::save(&path, &list).map_err(s)?;
+        Ok(list)
+    }
+
+    pub fn delete_snippet(&self, name: &str) -> Result<Vec<Snippet>, String> {
+        let path = self.snippets_path();
+        let mut list = snippets::load(&path);
+        list.retain(|x| x.name != name);
+        snippets::save(&path, &list).map_err(s)?;
+        Ok(list)
+    }
+
+    /// Resposta do usuario ao pedido de confirmacao da chave do servidor.
+    pub fn answer_host_key(&self, prompt_id: u32, accept: bool) {
+        if let Some(tx) = self.prompts.lock().unwrap().remove(&prompt_id) {
+            let _ = tx.send(accept);
+        }
+    }
+
+    pub async fn write(&self, id: u32, data: &[u8]) -> Result<(), String> {
+        let conns = self.conns.lock().await;
+        let conn = conns.get(&id).ok_or("sessao inexistente")?;
+        conn.writer.write(data).await.map_err(s)
+    }
+
+    pub async fn resize(&self, id: u32, cols: u32, rows: u32) -> Result<(), String> {
+        let conns = self.conns.lock().await;
+        let conn = conns.get(&id).ok_or("sessao inexistente")?;
+        conn.writer.resize(cols, rows).await.map_err(s)
+    }
+
+    /// Comeca (ou retoma, acrescentando) o registro da sessao em `path`.
+    pub fn log_start(&self, id: u32, path: &Path, title: &str) -> Result<(), String> {
+        let sink = LogSink::open(path, &format!("sessão {title}")).map_err(s)?;
+        self.logs.lock().unwrap().insert(id, sink);
+        Ok(())
+    }
+
+    pub fn log_stop(&self, id: u32) {
+        self.logs.lock().unwrap().remove(&id);
+    }
+
+    pub async fn close(&self, id: u32) {
+        self.logs.lock().unwrap().remove(&id);
+        if let Some(list) = self.tunnels.lock().unwrap().remove(&id) {
+            for (_, task) in list {
+                task.abort();
+            }
+        }
+        self.sftps.lock().await.remove(&id);
+        let conn = self.conns.lock().await.remove(&id);
+        if let Some(conn) = conn {
+            let _ = conn.session.disconnect().await;
+        }
+    }
+
+    // ---------- SFTP ----------
+    async fn sftp(&self, id: u32) -> Result<Arc<Sftp>, String> {
+        if let Some(x) = self.sftps.lock().await.get(&id) {
+            return Ok(x.clone());
+        }
+        let sftp = {
+            let conns = self.conns.lock().await;
+            let conn = conns.get(&id).ok_or("sessao inexistente")?;
+            conn.session.open_sftp().await.map_err(s)?
+        };
+        let sftp = Arc::new(sftp);
+        self.sftps.lock().await.insert(id, sftp.clone());
+        Ok(sftp)
+    }
+
+    fn begin(&self, tid: Option<u32>) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        if let Some(t) = tid {
+            self.transfers.lock().unwrap().insert(t, flag.clone());
+        }
+        flag
+    }
+
+    fn end(&self, tid: Option<u32>) {
+        if let Some(t) = tid {
+            self.transfers.lock().unwrap().remove(&t);
+        }
+    }
+
+    /// Pede o cancelamento de uma transferencia em andamento.
+    pub fn transfer_cancel(&self, tid: u32) {
+        if let Some(f) = self.transfers.lock().unwrap().get(&tid) {
+            f.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Callback de progresso: avisa a interface no maximo 10x por segundo e
+    /// devolve `false` quando o usuario cancelou.
+    fn progress(
+        &self,
+        id: u32,
+        name: String,
+        tid: Option<u32>,
+        cancel: Arc<AtomicBool>,
+    ) -> impl FnMut(u64, u64) -> bool {
+        let emit = self.emit.clone();
+        let mut last: Option<Instant> = None;
+        move |done, total| {
+            let due = last.map_or(true, |t| t.elapsed() >= Duration::from_millis(100));
+            if due || done == total {
+                last = Some(Instant::now());
+                emit(Event::SftpProgress { id, name: name.clone(), done, total, transfer_id: tid.unwrap_or(0) });
+            }
+            !cancel.load(Ordering::Relaxed)
+        }
+    }
+
+    pub async fn sftp_list(&self, id: u32, path: Option<&str>) -> Result<Listing, String> {
+        let sftp = self.sftp(id).await?;
+        let path = sftp.canonical(path.unwrap_or(".")).await.map_err(s)?;
+        let entries = sftp.list(&path).await.map_err(s)?;
+        Ok(Listing { path, entries })
+    }
+
+    pub async fn sftp_download(
+        &self,
+        id: u32,
+        remote: &str,
+        local: &Path,
+        tid: Option<u32>,
+    ) -> Result<u64, String> {
+        let sftp = self.sftp(id).await?;
+        let name = remote.rsplit('/').next().unwrap_or(remote).to_string();
+        let flag = self.begin(tid);
+        let r = sftp.download(remote, local, self.progress(id, name, tid, flag)).await;
+        self.end(tid);
+        if matches!(&r, Err(e) if e.to_string().contains("cancelada")) {
+            let _ = tokio::fs::remove_file(local).await; // arquivo parcial
+        }
+        r.map_err(s)
+    }
+
+    pub async fn sftp_download_to<W: AsyncWrite + Unpin>(
+        &self,
+        id: u32,
+        remote: &str,
+        dst: &mut W,
+    ) -> Result<u64, String> {
+        let sftp = self.sftp(id).await?;
+        let name = remote.rsplit('/').next().unwrap_or(remote).to_string();
+        let flag = Arc::new(AtomicBool::new(false));
+        sftp.download_to(remote, dst, self.progress(id, name, None, flag)).await.map_err(s)
+    }
+
+    pub async fn sftp_upload(
+        &self,
+        id: u32,
+        local: &Path,
+        remote_dir: &str,
+        tid: Option<u32>,
+    ) -> Result<u64, String> {
+        let name = local
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("nome de arquivo invalido")?
+            .to_string();
+        let sftp = self.sftp(id).await?;
+        let remote = join_remote(remote_dir, &name);
+        let flag = self.begin(tid);
+        let r = sftp.upload(local, &remote, self.progress(id, name, tid, flag)).await;
+        self.end(tid);
+        if matches!(&r, Err(e) if e.to_string().contains("cancelada")) {
+            let _ = sftp.remove(&remote, false).await; // arquivo parcial no servidor
+        }
+        r.map_err(s)
+    }
+
+    pub async fn sftp_upload_from<R: AsyncRead + Unpin>(
+        &self,
+        id: u32,
+        name: &str,
+        src: &mut R,
+        total: u64,
+        remote_dir: &str,
+    ) -> Result<u64, String> {
+        let sftp = self.sftp(id).await?;
+        let remote = join_remote(remote_dir, name);
+        let flag = Arc::new(AtomicBool::new(false));
+        sftp.upload_from(src, total, &remote, self.progress(id, name.to_string(), None, flag))
+            .await
+            .map_err(s)
+    }
+
+    /// Limite para abrir arquivos no editor.
+    const MAX_EDIT: u64 = 2 * 1024 * 1024;
+
+    pub async fn sftp_read_text(&self, id: u32, path: &str) -> Result<TextFile, String> {
+        self.sftp(id).await?.read_text(path, Self::MAX_EDIT).await.map_err(s)
+    }
+
+    /// Grava o texto editado. Se `expected_modified` nao bater com o servidor,
+    /// o arquivo mudou por fora e nada e gravado. Devolve o novo mtime.
+    pub async fn sftp_write_text(
+        &self,
+        id: u32,
+        path: &str,
+        content: &str,
+        expected_modified: Option<u64>,
+    ) -> Result<Option<u64>, String> {
+        let sftp = self.sftp(id).await?;
+        if let Some(exp) = expected_modified {
+            let (_, now) = sftp.stat(path).await.map_err(s)?;
+            if now.is_some() && now != Some(exp) {
+                return Err("o arquivo mudou no servidor desde que você o abriu; recarregue antes de salvar".into());
+            }
+        }
+        sftp.write_bytes(path, content.as_bytes()).await.map_err(s)?;
+        Ok(sftp.stat(path).await.map_err(s)?.1)
+    }
+
+    pub async fn sftp_upload_dir(
+        &self,
+        id: u32,
+        local: &Path,
+        remote_dir: &str,
+        tid: Option<u32>,
+    ) -> Result<u64, String> {
+        let name = local.file_name().and_then(|n| n.to_str()).unwrap_or("pasta").to_string();
+        let sftp = self.sftp(id).await?;
+        let flag = self.begin(tid);
+        let r = sftp.upload_dir(local, remote_dir, self.progress(id, name, tid, flag)).await;
+        self.end(tid);
+        r.map_err(s)
+    }
+
+    pub async fn sftp_download_dir(
+        &self,
+        id: u32,
+        remote: &str,
+        local_parent: &Path,
+        tid: Option<u32>,
+    ) -> Result<u64, String> {
+        let name = remote.trim_end_matches('/').rsplit('/').next().unwrap_or("pasta").to_string();
+        let sftp = self.sftp(id).await?;
+        let flag = self.begin(tid);
+        let r = sftp.download_dir(remote, local_parent, self.progress(id, name, tid, flag)).await;
+        self.end(tid);
+        r.map_err(s)
+    }
+
+    pub async fn sftp_mkdir(&self, id: u32, dir: &str, name: &str) -> Result<(), String> {
+        self.sftp(id).await?.mkdir(&join_remote(dir, name)).await.map_err(s)
+    }
+
+    /// Pastas sao excluidas com todo o conteudo; a interface pede confirmacao.
+    pub async fn sftp_remove(&self, id: u32, path: &str, is_dir: bool) -> Result<(), String> {
+        let sftp = self.sftp(id).await?;
+        if is_dir {
+            sftp.remove_recursive(path).await.map_err(s)
+        } else {
+            sftp.remove(path, false).await.map_err(s)
+        }
+    }
+
+    pub async fn sftp_rename(&self, id: u32, dir: &str, from: &str, to: &str) -> Result<(), String> {
+        self.sftp(id)
+            .await?
+            .rename(&join_remote(dir, from), &join_remote(dir, to))
+            .await
+            .map_err(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::b64;
+
+    #[test]
+    fn base64_confere_com_os_vetores_do_rfc() {
+        assert_eq!(b64(b""), "");
+        assert_eq!(b64(b"M"), "TQ==");
+        assert_eq!(b64(b"Ma"), "TWE=");
+        assert_eq!(b64(b"Man"), "TWFu");
+        assert_eq!(b64(b"foobar"), "Zm9vYmFy");
+    }
+}
