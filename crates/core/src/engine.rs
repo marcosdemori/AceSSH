@@ -15,9 +15,11 @@ use crate::hosts::{self, SavedHost};
 use crate::store::{KnownHost, Migration, Recent, Store};
 use crate::logsink::LogSink;
 use crate::snippets::Snippet;
+use crate::files::Files;
+use crate::ftp::{ConnectError, FtpClient, FtpConfig};
 use crate::sftp::{FileEntry, Sftp, TextFile};
 use crate::ssh::{
-    Asks, HostKeyAsk, HostKeyPolicy, KbdAsk, KbdPrompt, PassphraseAsk, ShellEvent, ShellWriter, SshSession,
+    Asks, HostKeyAsk, HostKeyPolicy, HostKeyPrompt, KbdAsk, KbdPrompt, PassphraseAsk, ShellEvent, ShellWriter, SshSession,
 };
 use crate::{Auth, HostConfig};
 
@@ -92,6 +94,9 @@ pub struct ConnectArgs {
     pub rows: u32,
     #[serde(default)]
     pub jump: Option<JumpArgs>,
+    /// "ssh" (padrao), "ftp" ou "ftps".
+    #[serde(default)]
+    pub protocol: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -132,6 +137,8 @@ pub struct Engine {
     /// Canal SFTP por sessao, aberto sob demanda. O `Arc` evita segurar o
     /// lock da conexao durante transferencias (o terminal continua livre).
     sftps: Mutex<HashMap<u32, Arc<Sftp>>>,
+    /// Sessoes FTP/FTPS (so painel de arquivos, sem terminal).
+    ftps: Mutex<HashMap<u32, Arc<FtpClient>>>,
 }
 
 fn s<E: std::fmt::Display>(e: E) -> String {
@@ -164,6 +171,7 @@ impl Engine {
             transfers: std::sync::Mutex::new(HashMap::new()),
             conns: Mutex::new(HashMap::new()),
             sftps: Mutex::new(HashMap::new()),
+            ftps: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -289,6 +297,11 @@ impl Engine {
     }
 
     pub async fn connect(self: &Arc<Self>, args: ConnectArgs) -> Result<u32, String> {
+        match args.protocol.as_deref() {
+            Some("ftp") => return self.ftp_connect(args, false).await,
+            Some("ftps") => return self.ftp_connect(args, true).await,
+            _ => {}
+        }
         let jump = match args.jump {
             Some(j) => Some(
                 self.dial(j.host, j.port, j.user, j.key_path, j.password, None)
@@ -353,6 +366,51 @@ impl Engine {
             }
             (me.emit)(Event::SshClosed { id, lost });
         });
+        Ok(id)
+    }
+
+    // ---------- FTP / FTPS ----------
+    /// Abre uma sessao so de arquivos. Certificado FTPS desconhecido: pergunta ao
+    /// usuario como na chave SSH (mesmo evento `host-key-prompt`) e tenta de novo.
+    async fn ftp_connect(self: &Arc<Self>, args: ConnectArgs, secure: bool) -> Result<u32, String> {
+        if args.jump.is_some() {
+            return Err("FTP não usa servidor intermediário (jump host); remova-o para conectar".into());
+        }
+        let cfg = FtpConfig {
+            host: args.host.trim().to_string(),
+            port: args.port,
+            user: if args.user.trim().is_empty() { "anonymous".into() } else { args.user.trim().to_string() },
+            password: args.password.unwrap_or_default(),
+            secure,
+        };
+        let mut asked = false;
+        let client = loop {
+            match FtpClient::connect(cfg.clone(), self.store.clone()).await {
+                Ok(c) => break c,
+                Err(ConnectError::Other(e)) => return Err(e.to_string()),
+                Err(ConnectError::Untrusted { id, fingerprint }) => {
+                    if asked {
+                        return Err("o certificado do servidor mudou durante a conexão".into());
+                    }
+                    if let Some(known) = self.store.known_fingerprint(&id)? {
+                        return Err(format!(
+                            "O certificado de {id} MUDOU (esperado {known}, recebido {fingerprint}). \
+                             Pode ser um ataque ou o certificado foi renovado. Se a mudança for \
+                             esperada, esqueça o antigo em Exibir → Servidores conhecidos."
+                        ));
+                    }
+                    let ask = self.host_key_ask();
+                    let prompt = HostKeyPrompt { host: id.clone(), fingerprint: fingerprint.clone() };
+                    if !(ask.0)(prompt).await {
+                        return Err(format!("Conexão cancelada: o certificado de {id} não foi confirmado."));
+                    }
+                    self.store.remember_fingerprint(&id, &fingerprint)?;
+                    asked = true;
+                }
+            }
+        };
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        self.ftps.lock().await.insert(id, Arc::new(client));
         Ok(id)
     }
 
@@ -518,6 +576,11 @@ impl Engine {
             }
         }
         self.sftps.lock().await.remove(&id);
+        let ftp = self.ftps.lock().await.remove(&id);
+        if let Some(ftp) = ftp {
+            ftp.close().await;
+            return;
+        }
         let conn = self.conns.lock().await.remove(&id);
         if let Some(conn) = conn {
             let _ = conn.session.disconnect().await;
@@ -525,9 +588,13 @@ impl Engine {
     }
 
     // ---------- SFTP ----------
-    async fn sftp(&self, id: u32) -> Result<Arc<Sftp>, String> {
+    /// Arquivos da sessao: FTP/FTPS, ou o canal SFTP da sessao SSH (aberto sob demanda).
+    async fn sftp(&self, id: u32) -> Result<Files, String> {
+        if let Some(x) = self.ftps.lock().await.get(&id) {
+            return Ok(Files::Ftp(x.clone()));
+        }
         if let Some(x) = self.sftps.lock().await.get(&id) {
-            return Ok(x.clone());
+            return Ok(Files::Sftp(x.clone()));
         }
         let sftp = {
             let conns = self.conns.lock().await;
@@ -536,7 +603,7 @@ impl Engine {
         };
         let sftp = Arc::new(sftp);
         self.sftps.lock().await.insert(id, sftp.clone());
-        Ok(sftp)
+        Ok(Files::Sftp(sftp))
     }
 
     fn begin(&self, tid: Option<u32>) -> Arc<AtomicBool> {

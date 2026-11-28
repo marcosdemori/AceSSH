@@ -11,3 +11,10 @@ serde_json = "1"
 russh-sftp = "4"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "fs", "sync"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
+# FTP/FTPS. TLS com rustls + ring (mesmo motivo do russh: sem NASM no Windows).
+suppaftp = { version = "13.1", default-features = false, features = ["tokio-rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+webpki-roots = "1"
+ring = "0.17"
+jiff = { version = "1", default-features = false, features = ["std"] }

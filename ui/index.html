@@ -132,6 +132,10 @@
       #filesbtn { margin-left: auto; border: 0; border-radius: 0; background: transparent; color: var(--accent); padding: 0 14px; font-size: 13px; }
       .files { width: clamp(260px, 36%, 400px); flex: none; display: none; flex-direction: column; border-left: 1px solid var(--line); background: var(--bg-2); font-size: 13px; }
       .files button, .files input { padding: 4px 8px; font-size: 12px; }
+      /* aba FTP/FTPS: so o painel de arquivos, ocupando a aba inteira */
+      .term.ftp .termbox { display: none; }
+      .term.ftp .files { flex: 1; width: auto; border-left: 0; }
+      .fwarn { margin: 8px 8px 0; padding: 6px 8px; border-radius: 6px; background: #422006; color: #fcd34d; font-size: 12px; }
       .fhead { display: flex; gap: 6px; padding: 8px; flex-wrap: wrap; }
       .fpath { padding: 0 10px 6px; color: var(--muted); word-break: break-all; font-family: Consolas, monospace; font-size: 12px; }
       .fmk { display: none; gap: 6px; padding: 0 8px 8px; }
@@ -209,6 +213,8 @@
       .srv .meta .go:hover { background: var(--accent); color: var(--bg); }
       .badge { padding: 1px 7px; border-radius: 999px; background: var(--bg-3); color: var(--muted); font-size: 11px; white-space: nowrap; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
       .badge.live { background: #14532d; color: #86efac; }
+      .badge.warn { background: #422006; color: #fcd34d; }
+      .ftpwarn { padding: 6px 8px; border-radius: 6px; background: #422006; color: #fcd34d; font-size: 12px; }
       .star { align-self: start; padding: 0 2px; border: 0; background: transparent; color: var(--line-2); font-size: 16px; line-height: 1; }
       .star:hover { color: #fbbf24; }
       .star.on { color: #fbbf24; }
@@ -379,18 +385,26 @@
             </div>
             <input id="group" list="groups" maxlength="60" placeholder="Grupo (opcional, ex.: Clientes)" autocomplete="off" />
             <datalist id="groups"></datalist>
+            <label class="lbl">Protocolo
+              <select id="protocol">
+                <option value="ssh">SSH (terminal + SFTP)</option>
+                <option value="ftps">FTPS (FTP com TLS)</option>
+                <option value="ftp">FTP (sem criptografia)</option>
+              </select>
+            </label>
+            <div id="ftpWarn" class="ftpwarn" hidden>FTP sem criptografia: senha e arquivos trafegam abertos na rede. Prefira FTPS ou SSH.</div>
             <div class="row">
               <input id="host" placeholder="Servidor (host/IP)" required />
               <input id="port" type="number" value="22" min="1" max="65535" />
             </div>
             <input id="user" placeholder="Usuário" required />
-            <div class="row keyrow">
+            <div class="row keyrow" id="keyRow">
               <input id="key" placeholder="Caminho da chave privada (opcional)" />
               <button id="pickKey" type="button">Escolher…</button>
             </div>
             <input id="password" type="password" placeholder="Senha (vazio: chave ou ssh-agent)" autocomplete="off" />
             <label class="chk" id="rememberRow"><input id="remember" type="checkbox" /> Lembrar senha no cofre do Windows</label>
-            <label class="lbl">Via servidor intermediário (jump host)
+            <label class="lbl" id="jumpRow">Via servidor intermediário (jump host)
               <select id="jump"><option value="">(conexão direta)</option></select>
             </label>
             <div class="btns">

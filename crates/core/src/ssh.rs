@@ -28,6 +28,7 @@ pub enum Error {
     /// Mensagem pronta para o usuario (tuneis, etc.).
     Msg(String),
     Sftp(String),
+    Ftp(String),
 }
 
 impl std::fmt::Display for Error {
@@ -39,6 +40,7 @@ impl std::fmt::Display for Error {
             Error::HostKeyRejected => write!(f, "chave do servidor rejeitada"),
             Error::HostKey(e) | Error::Msg(e) => write!(f, "{e}"),
             Error::Sftp(e) => write!(f, "erro SFTP: {e}"),
+            Error::Ftp(e) => write!(f, "erro FTP: {e}"),
         }
     }
 }

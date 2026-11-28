@@ -22,7 +22,7 @@ use crate::snippets::Snippet;
 pub const DB_FILE: &str = "acessh.db";
 
 /// Versao do esquema (PRAGMA user_version). Suba ao mudar as tabelas.
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS hosts (
@@ -126,18 +126,29 @@ fn host_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SavedHost> {
         jump: r.get("jump")?,
         // A tabela de recentes nao tem a coluna (o icone vem do servidor salvo).
         icon: r.get::<_, Option<String>>("icon").ok().flatten(),
+        protocol: crate::hosts::sanitize_protocol(r.get::<_, Option<String>>("protocol").ok().flatten()),
     })
 }
 
 /// Insere ou substitui pelo nome (mantem a posicao original na lista).
 fn upsert_host_tx(tx: &Transaction<'_>, h: &SavedHost) -> rusqlite::Result<()> {
     tx.execute(
-        "INSERT INTO hosts (name, host, port, user, key_path, grp, jump, icon)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        "INSERT INTO hosts (name, host, port, user, key_path, grp, jump, icon, protocol)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(name) DO UPDATE SET host = excluded.host, port = excluded.port,
              user = excluded.user, key_path = excluded.key_path, grp = excluded.grp,
-             jump = excluded.jump, icon = excluded.icon",
-        params![h.name, h.host, h.port, h.user, h.key_path, h.group, h.jump, crate::hosts::sanitize_icon(h.icon.clone())],
+             jump = excluded.jump, icon = excluded.icon, protocol = excluded.protocol",
+        params![
+            h.name,
+            h.host,
+            h.port,
+            h.user,
+            h.key_path,
+            h.group,
+            h.jump,
+            crate::hosts::sanitize_icon(h.icon.clone()),
+            crate::hosts::sanitize_protocol(h.protocol.clone())
+        ],
     )?;
     Ok(())
 }
@@ -205,6 +216,13 @@ impl Store {
         if version < 2 {
             // v2: icone por servidor (galeria ou imagem pequena).
             conn.execute_batch("ALTER TABLE hosts ADD COLUMN icon TEXT;").map_err(s)?;
+        }
+        if version < 3 {
+            // v3: protocolo (SSH, FTP ou FTPS) do servidor e da conexao recente.
+            conn.execute_batch(
+                "ALTER TABLE hosts ADD COLUMN protocol TEXT; ALTER TABLE recents ADD COLUMN protocol TEXT;",
+            )
+            .map_err(s)?;
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(s)?;
         let store = Store { conn: Mutex::new(conn), path, migration: Mutex::new(None) };
@@ -305,7 +323,7 @@ impl Store {
     pub fn list_hosts(&self) -> Result<Vec<SavedHost>, String> {
         let conn = self.lock();
         let mut st = conn
-            .prepare("SELECT name, host, port, user, key_path, grp, jump, icon FROM hosts ORDER BY rowid")
+            .prepare("SELECT name, host, port, user, key_path, grp, jump, icon, protocol FROM hosts ORDER BY rowid")
             .map_err(s)?;
         let rows = st.query_map([], host_from_row).map_err(s)?;
         rows.collect::<Result<_, _>>().map_err(s)
@@ -415,7 +433,7 @@ impl Store {
     pub fn recents(&self) -> Result<Vec<Recent>, String> {
         let conn = self.lock();
         let mut st = conn
-            .prepare("SELECT name, host, port, user, key_path, grp, jump, ts FROM recents ORDER BY ts DESC")
+            .prepare("SELECT name, host, port, user, key_path, grp, jump, protocol, ts FROM recents ORDER BY ts DESC")
             .map_err(s)?;
         let rows = st
             .query_map([], |r| Ok(Recent { host: host_from_row(r)?, ts: r.get("ts")? }))
@@ -426,12 +444,22 @@ impl Store {
     pub fn add_recent(&self, h: &SavedHost, ts: i64) -> Result<(), String> {
         self.lock()
             .execute(
-                "INSERT INTO recents (name, host, port, user, key_path, grp, jump, ts)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                "INSERT INTO recents (name, host, port, user, key_path, grp, jump, ts, protocol)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(name) DO UPDATE SET host = excluded.host, port = excluded.port,
                      user = excluded.user, key_path = excluded.key_path, grp = excluded.grp,
-                     jump = excluded.jump, ts = MAX(recents.ts, excluded.ts)",
-                params![h.name, h.host, h.port, h.user, h.key_path, h.group, h.jump, ts],
+                     jump = excluded.jump, protocol = excluded.protocol, ts = MAX(recents.ts, excluded.ts)",
+                params![
+                    h.name,
+                    h.host,
+                    h.port,
+                    h.user,
+                    h.key_path,
+                    h.group,
+                    h.jump,
+                    ts,
+                    crate::hosts::sanitize_protocol(h.protocol.clone())
+                ],
             )
             .map_err(s)?;
         Ok(())
@@ -492,6 +520,7 @@ mod tests {
             group: Some("Prod".into()),
             jump: None,
             icon: None,
+            protocol: None,
         }
     }
 
@@ -594,6 +623,23 @@ mod tests {
         v.icon = Some("g:cloud".into());
         st.upsert_hosts(&[v]).unwrap();
         assert_eq!(st.list_hosts().unwrap()[0].icon.as_deref(), Some("g:cloud"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn protocolo_e_gravado_nos_servidores_e_recentes() {
+        let dir = tmp("protocolo");
+        let st = Store::open(&dir).unwrap();
+        let mut a = h("a", 21);
+        a.protocol = Some("FTPS".into());
+        let mut b = h("b", 22);
+        b.protocol = Some("ssh".into()); // SSH e o padrao: grava como None
+        st.upsert_hosts(&[a, b]).unwrap();
+        let list = st.list_hosts().unwrap();
+        assert_eq!(list[0].protocol.as_deref(), Some("ftps"));
+        assert_eq!(list[1].protocol, None);
+        st.add_recent(&list[0], 1).unwrap();
+        assert_eq!(st.recents().unwrap()[0].host.protocol.as_deref(), Some("ftps"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

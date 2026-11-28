@@ -140,7 +140,7 @@ function renderList() {
     name.className = "li-name";
     name.textContent = h.name;
     const small = document.createElement("small");
-    small.textContent = `${h.user}@${h.host}:${h.port}`;
+    small.textContent = (isFtp(h) ? `${h.protocol.toUpperCase()} · ` : "") + `${h.user}@${h.host}:${h.port}`;
     info.append(name, small);
     li.append(av, info);
     li.title = `${h.name} — duplo clique para conectar`;
@@ -225,6 +225,7 @@ function selectHost(h) {
   $("host").value = h.host;
   $("port").value = h.port;
   $("user").value = h.user;
+  $("protocol").value = h.protocol || "ssh";
   $("key").value = h.key_path || "";
   $("group").value = h.group || "";
   formIcon = h.icon || null;
@@ -235,6 +236,7 @@ function selectHost(h) {
   $("remember").checked = false;
   $("password").placeholder = PW_PLACEHOLDER;
   setFormOpen(true, `Editar: ${h.name}`);
+  applyProtocol(false);
   msg("");
   renderHome();
   if (activeTab) activate(null); // mostra o formulario para conectar em nova aba
@@ -405,18 +407,43 @@ $("iconPick").addEventListener("click", async () => {
 });
 for (const id of ["name", "group", "host"]) $(id).addEventListener("input", refreshIconPick);
 
+// ---------- protocolo: SSH (terminal + SFTP), FTPS ou FTP (so arquivos) ----------
+const PROTO_PORT = { ssh: 22, ftps: 21, ftp: 21 };
+const isFtp = (h) => !!h && (h.protocol === "ftp" || h.protocol === "ftps");
+
+// Ajusta o formulario ao protocolo. `changed` = o usuario trocou agora (corrige a porta padrao).
+let lastProto = "ssh";
+function applyProtocol(changed) {
+  const p = $("protocol").value;
+  const ftp = p !== "ssh";
+  if (changed && Number($("port").value) === PROTO_PORT[lastProto]) $("port").value = PROTO_PORT[p];
+  lastProto = p;
+  $("keyRow").style.display = ftp ? "none" : "";
+  $("jumpRow").style.display = ftp ? "none" : "";
+  $("ftpWarn").hidden = p !== "ftp";
+  $("user").placeholder = ftp ? "Usuário (vazio: anonymous)" : "Usuário";
+  $("user").required = !ftp;
+  if (!$("remember").checked) $("password").placeholder = ftp ? "Senha" : PW_PLACEHOLDER;
+}
+$("protocol").addEventListener("change", () => applyProtocol(true));
+
 function currentHost() {
+  const proto = $("protocol").value;
+  const ftp = proto !== "ssh";
+  const user = $("user").value.trim() || (ftp ? "anonymous" : "");
   return {
-    name: $("name").value.trim() || `${$("user").value.trim()}@${$("host").value.trim()}`,
+    name: $("name").value.trim() || `${user}@${$("host").value.trim()}`,
     host: $("host").value.trim(),
-    port: Number($("port").value) || 22,
-    user: $("user").value.trim(),
-    key_path: $("key").value.trim() || null,
+    port: Number($("port").value) || PROTO_PORT[proto],
+    user,
+    key_path: ftp ? null : $("key").value.trim() || null,
     group: $("group").value.trim() || null,
-    jump: $("jump").value || null,
+    jump: ftp ? null : $("jump").value || null,
     icon: formIcon,
+    protocol: ftp ? proto : null,
   };
 }
+
 
 async function loadHosts() {
   try {
@@ -431,6 +458,8 @@ function newConnection() {
   selected = null;
   form.reset();
   $("port").value = 22;
+  $("protocol").value = "ssh";
+  applyProtocol(false);
   formIcon = null;
   refreshIconPick();
   setFormOpen(true, "Nova conexão");
@@ -517,7 +546,7 @@ function renderTabs() {
   plus.addEventListener("click", newConnection);
   tabsEl.appendChild(plus);
   updateStatus();
-  if (activeTab && !activeTab.closed && !activeTab.local) {
+  if (activeTab && !activeTab.closed && !activeTab.local && !activeTab.ftp) {
     const fb = document.createElement("button");
     fb.id = "filesbtn";
     fb.type = "button";
@@ -983,6 +1012,7 @@ async function loadFiles(tab, path = null) {
 }
 
 function toggleFiles(tab) {
+  if (tab.ftp) return; // aba FTP e so o painel de arquivos
   tab.filesOpen = !tab.filesOpen;
   tab.fp.el.style.display = tab.filesOpen ? "flex" : "none";
   renderTabs();
@@ -1045,10 +1075,10 @@ function createTab(title) {
   fit.fit();
 
   term.onData((d) => {
-    if (tab.id === null || tab.closed) return;
+    if (tab.id === null || tab.closed || tab.ftp) return;
     const bytes = Array.from(encoder.encode(d));
     // Em modo broadcast, a digitacao vai para todas as sessoes ativas.
-    const targets = broadcast ? tabs.filter((t) => t.id !== null && !t.closed) : [tab];
+    const targets = broadcast ? tabs.filter((t) => t.id !== null && !t.closed && !t.ftp) : [tab];
     for (const t of targets) sendTo(t, bytes);
   });
 
@@ -1077,7 +1107,7 @@ function createTab(title) {
     try { await pasteText(term, await navigator.clipboard.readText()); } catch { /* permissao negada */ }
   });
   term.onResize(({ cols, rows }) => {
-    if (tab.id !== null && !tab.closed) invoke(tab.local ? "local_resize" : "ssh_resize", { id: tab.id, cols, rows });
+    if (tab.id !== null && !tab.closed && !tab.ftp) invoke(tab.local ? "local_resize" : "ssh_resize", { id: tab.id, cols, rows });
   });
   return tab;
 }
@@ -1121,9 +1151,12 @@ async function setupEvents() {
   // Servidor novo: mostra a impressao digital e pergunta se confia.
   await listen("host-key-prompt", async (e) => {
     const { prompt_id, host, fingerprint } = e.payload;
+    const cert = host.startsWith("ftps://"); // certificado TLS de servidor FTPS
     const ok = await confirmDialog(
-      "Servidor desconhecido",
-      `Primeira conexão com ${host}.\n\nImpressão digital (SHA256):\n${fingerprint}\n\n` +
+      cert ? "Certificado não reconhecido" : "Servidor desconhecido",
+      (cert
+        ? `O certificado TLS de ${host} não é de uma autoridade reconhecida (autoassinado ou CA interna).\n\nImpressão digital do certificado:\n${fingerprint}\n\n`
+        : `Primeira conexão com ${host}.\n\nImpressão digital (SHA256):\n${fingerprint}\n\n`) +
         "Confirme com o administrador do servidor antes de confiar. Se for diferente, cancele.",
       "Confiar e conectar",
       false,
@@ -1506,6 +1539,7 @@ function renderSnippets() {
 function runSnippet(sn) {
   const t = activeTab;
   if (!t || t.closed || t.id === null) return statusNote("Abra uma sessão para usar o snippet.");
+  if (t.ftp) return statusNote("Snippets precisam de uma sessão SSH.");
   const text = sn.command.replace(/\r?\n/g, "\r") + (sn.auto_enter ? "\r" : "");
   sendTo(t, Array.from(encoder.encode(text)));
   t.term.focus();
@@ -1541,7 +1575,7 @@ const doFind = (back) => {
   if (back) activeTab.search.findPrevious(sInput.value); else activeTab.search.findNext(sInput.value);
 };
 function openSearch() {
-  if (!activeTab) return;
+  if (!activeTab || activeTab.ftp) return;
   searchbar.style.display = "flex";
   sInput.focus();
   sInput.select();
@@ -1580,6 +1614,7 @@ async function openLocal(shell, label) {
 async function toggleLog() {
   const tab = activeTab;
   if (!tab || tab.closed || tab.id === null) return statusNote("Abra uma sessão para registrar.");
+  if (tab.ftp) return statusNote("Sessões FTP não têm terminal para registrar.");
   try {
     if (tab.logging) {
       await invoke("log_stop", { id: tab.id });
@@ -1603,7 +1638,7 @@ async function toggleLog() {
 // ---------- broadcast, temas, tuneis, exportar ----------
 async function toggleBroadcast() {
   if (!broadcast) {
-    const live = tabs.filter((t) => !t.closed).length;
+    const live = tabs.filter((t) => !t.closed && !t.ftp).length;
     if (live < 2) return statusNote("Broadcast precisa de pelo menos 2 sessões ativas.");
     const ok = await confirmDialog("Enviar para todas as abas", `Tudo que você digitar será enviado para as ${live} sessões ativas ao mesmo tempo. Use com cuidado.`, "Ativar", true);
     if (!ok) return;
@@ -1677,7 +1712,7 @@ function showKnownHosts() {
 
 function showTunnels() {
   const tab = activeTab;
-  if (!tab || tab.closed || tab.local || tab.id === null) return statusNote("Túneis precisam de uma sessão SSH.");
+  if (!tab || tab.closed || tab.local || tab.ftp || tab.id === null) return statusNote("Túneis precisam de uma sessão SSH.");
   infoDialog((box) => {
     box.classList.add("modal-wide");
     const h = document.createElement("h3");
@@ -1732,7 +1767,7 @@ function showTunnels() {
 let favorites = new Set();
 let recents = []; // um registro por servidor (ultima conexao), mais recente primeiro
 const RECENT_SHOWN = 8;
-const hostFields = (h) => ({ name: h.name, host: h.host, port: h.port, user: h.user, key_path: h.key_path || null, group: h.group || null, jump: h.jump || null });
+const hostFields = (h) => ({ name: h.name, host: h.host, port: h.port, user: h.user, key_path: h.key_path || null, group: h.group || null, jump: h.jump || null, protocol: h.protocol || null });
 
 async function toggleFavorite(name) {
   try { favorites = new Set(await invoke("favorite_set", { name, on: !favorites.has(name) })); }
@@ -1852,6 +1887,8 @@ function serverCard(h, live, last) {
   star.addEventListener("click", (e) => { e.stopPropagation(); toggleFavorite(h.name); });
   const meta = el("div", "meta");
   if (live) meta.appendChild(el("span", "badge live", "conectado"));
+  if (h.protocol === "ftps") meta.appendChild(el("span", "badge", "FTPS"));
+  if (h.protocol === "ftp") { const b = el("span", "badge warn", "FTP"); b.title = "Sem criptografia"; meta.appendChild(b); }
   if (h.jump) meta.appendChild(el("span", "badge", `via ${h.jump}`));
   if (h.key_path) { const b = el("span", "badge", "chave"); b.title = h.key_path; meta.appendChild(b); }
   if (last) meta.appendChild(el("span", "when", ago(last)));
@@ -1954,7 +1991,7 @@ function renderRecent() {
     const li = el("li");
     const info = el("div", "li-info");
     info.append(el("div", "li-name", r.name),
-      el("small", "", `${r.user}@${r.host}:${r.port}` + (r.jump ? ` · via ${r.jump}` : "")));
+      el("small", "", (isFtp(r) ? `${r.protocol.toUpperCase()} · ` : "") + `${r.user}@${r.host}:${r.port}` + (r.jump ? ` · via ${r.jump}` : "")));
     const rm = el("button", "rm", "×");
     rm.type = "button";
     rm.title = "Remover dos recentes";
@@ -2013,7 +2050,7 @@ narrowMq.addEventListener("change", applyNarrow);
 applyNarrow();
 
 function toggleSidebar() { document.body.classList.toggle("no-sidebar"); requestAnimationFrame(() => activeTab && activeTab.fit.fit()); }
-function toggleActiveFiles() { if (activeTab && !activeTab.closed && !activeTab.local) toggleFiles(activeTab); }
+function toggleActiveFiles() { if (activeTab && !activeTab.closed && !activeTab.local && !activeTab.ftp) toggleFiles(activeTab); }
 function zoomTerm(delta) {
   termFont = delta === 0 ? 14 : Math.min(28, Math.max(9, termFont + delta));
   setPref("font", termFont);
@@ -2215,6 +2252,7 @@ async function connectArgs(tab) {
     cols: tab.term.cols,
     rows: tab.term.rows,
     jump: await jumpArgs(h),
+    protocol: h.protocol || null,
   };
 }
 
@@ -2263,17 +2301,33 @@ async function reconnectTab(tab, oldId) {
   renderTabs();
 }
 
+// Aba FTP/FTPS: sem terminal, so o painel de arquivos ocupando a aba.
+function makeFtpTab(tab) {
+  tab.ftp = true;
+  tab.filesOpen = true;
+  tab.el.classList.add("ftp");
+  tab.fp.el.style.display = "flex";
+  if (tab.host.protocol === "ftp") {
+    const w = document.createElement("div");
+    w.className = "fwarn";
+    w.textContent = "FTP sem criptografia: senha e arquivos trafegam abertos na rede.";
+    tab.fp.el.prepend(w);
+  }
+}
+
 async function openConnection(h, password) {
   await eventsReady;
   const tab = createTab(h.name);
   tab.host = h;
   tab.pw = password || null; // so em memoria, para reconectar; some ao fechar a aba
+  if (isFtp(h)) { makeFtpTab(tab); renderTabs(); }
   try {
     const id = await invoke("ssh_connect", { args: await connectArgs(tab) });
     tab.id = id;
     tabsById.set(id, tab);
     for (const chunk of pending.get(id) || []) tab.term.write(chunk);
     pending.delete(id);
+    if (tab.ftp) loadFiles(tab, null);
     persistTabs();
     addRecent(h);
     return true;

@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  Cliente SSH e SFTP para desktop e navegador, escrito em Rust.<br/>
+  Cliente SSH, SFTP e FTP/FTPS para desktop e navegador, escrito em Rust.<br/>
   Terminal, gerenciador de servidores e editor de arquivos remotos em um só aplicativo.
 </p>
 
@@ -61,6 +61,14 @@
 - Arrastar e soltar arquivos ou pastas para a aba.
 - **Editor de texto remoto** (até 2 MB, UTF-8): salva de volta ao servidor e recusa sobrescrever se o arquivo mudou por fora.
 
+**FTP e FTPS**
+- Escolha o **protocolo** no cadastro do servidor: SSH, **FTPS** (FTP com TLS explícito, `AUTH TLS`) ou **FTP**.
+- A aba FTP abre direto no painel de arquivos, com as mesmas funções do SFTP (fila, pastas inteiras, editor).
+- Certificado FTPS fora das autoridades reconhecidas (autoassinado, CA interna): o AceSSH mostra a impressão
+  digital e pergunta, como na chave SSH; se mudar depois, a conexão é recusada.
+- FTP sem criptografia mostra um aviso: senha e arquivos trafegam abertos na rede.
+- Modo passivo; FTPS implícito (porta 990) ainda não é suportado.
+
 **Rede**
 - **Túneis de porta** locais (`127.0.0.1:porta → destino`) pelo servidor SSH, no desktop.
 
@@ -91,7 +99,7 @@ Veja [Desenvolvimento](#desenvolvimento).
 3. **Primeira conexão:** o AceSSH mostra a **impressão digital** do servidor. Confirme com quem administra
    o servidor antes de aceitar. Se ela mudar depois, a conexão é recusada.
 4. **Arquivos:** com a sessão aberta, use **Arquivos (SFTP)** na barra de abas. Clique no nome de um arquivo
-   para abrir no editor.
+   para abrir no editor. Servidores FTP/FTPS abrem direto no painel de arquivos.
 5. **Grupos e snippets:** preencha o campo *Grupo* ao salvar; use a aba **Snippets** da barra lateral para
    comandos repetidos.
 
@@ -229,7 +237,7 @@ O que **não** vai junto e precisa ser refeito na outra máquina:
 ```
 acessh/
 ├─ crates/
-│  ├─ core/      acessh-core: SSH (russh), SFTP, servidores, snippets, motor compartilhado
+│  ├─ core/      acessh-core: SSH (russh), SFTP, FTP/FTPS, servidores, snippets, motor compartilhado
 │  └─ server/    acessh-server: HTTP + WebSocket, contas, HTTPS
 ├─ src-tauri/    acessh-desktop: aplicativo Tauri v2 (cofre, terminal local, diálogos nativos)
 ├─ ui/           interface (Vite + xterm.js), a mesma no desktop e na web
@@ -239,7 +247,7 @@ acessh/
 O motor (`acessh_core::engine`) é usado tanto pelo desktop quanto pelo servidor web: a interface fala com ele
 por comandos e eventos, trocando apenas o transporte (Tauri no desktop, WebSocket no navegador).
 
-Principais bibliotecas: [russh](https://github.com/Eugeny/russh) e russh-sftp (SSH/SFTP),
+Principais bibliotecas: [russh](https://github.com/Eugeny/russh) e russh-sftp (SSH/SFTP), [suppaftp](https://github.com/veeso/suppaftp) (FTP/FTPS),
 [Tauri](https://tauri.app) v2, [xterm.js](https://xtermjs.org), [axum](https://github.com/tokio-rs/axum),
 Argon2 e [portable-pty](https://github.com/wez/wezterm/tree/main/pty) (terminal local).
 
