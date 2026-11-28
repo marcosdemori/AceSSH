@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="assets/brand/acessh-horizontal-light.png" alt="AceSSH" width="520" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/acessh-horizontal-dark.png" />
+    <img src="assets/brand/acessh-horizontal-light.png" alt="AceSSH" width="520" />
+  </picture>
 </p>
 
 <p align="center">

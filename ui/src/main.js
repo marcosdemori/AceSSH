@@ -143,6 +143,13 @@ function renderList() {
     small.textContent = (isFtp(h) ? `${h.protocol.toUpperCase()} · ` : "") + `${h.user}@${h.host}:${h.port}`;
     info.append(name, small);
     li.append(av, info);
+    const ping = pingMap.get(pingKey(h));
+    if (ping) {
+      const sp = document.createElement("span");
+      sp.className = "side-ping" + (ping.online ? "" : " off");
+      sp.textContent = ping.online ? `${ping.latency_ms}ms` : "off";
+      li.appendChild(sp);
+    }
     li.title = `${h.name} — duplo clique para conectar`;
     if (h.name === selected) li.className = "active";
     li.addEventListener("click", () => selectHost(h));
@@ -552,7 +559,13 @@ function renderTabs() {
     fb.type = "button";
     fb.textContent = activeTab.filesOpen ? "Ocultar arquivos" : "Arquivos (SFTP)";
     fb.addEventListener("click", () => toggleFiles(activeTab));
-    tabsEl.appendChild(fb);
+    const mb = document.createElement("button");
+    mb.id = "monbtn";
+    mb.type = "button";
+    mb.className = activeTab.monOpen ? "on" : "";
+    mb.textContent = activeTab.monOpen ? "Ocultar monitor" : "Monitoramento";
+    mb.addEventListener("click", () => toggleMonitor(activeTab));
+    tabsEl.append(fb, mb);
   }
 }
 
@@ -1052,9 +1065,14 @@ function toggleSplit() {
 function createTab(title) {
   const el = document.createElement("div");
   el.className = "term";
+  const col = document.createElement("div");
+  col.className = "term-col";
+  const monEl = document.createElement("div");
+  monEl.className = "term-mon";
   const box = document.createElement("div");
   box.className = "termbox";
-  el.appendChild(box);
+  col.append(monEl, box);
+  el.appendChild(col);
   termsEl.appendChild(el);
   const term = new Terminal({
     cursorBlink: true,
@@ -1066,7 +1084,7 @@ function createTab(title) {
   term.loadAddon(fit);
   const search = new SearchAddon();
   term.loadAddon(search);
-  const tab = { id: null, title, el, term, fit, search, queue: [], pumping: false, closed: false, filesOpen: false, cwd: null, entries: [], fp: null };
+  const tab = { id: null, title, el, monEl, term, fit, search, queue: [], pumping: false, closed: false, filesOpen: false, monOpen: false, monPaused: false, metrics: null, history: { cpu: [], mem: [], rx: [], tx: [] }, cwd: null, entries: [], fp: null };
   buildFilesPanel(tab);
   el.appendChild(tab.fp.el);
   tabs.push(tab);
@@ -1222,7 +1240,7 @@ function updateStatus() {
   left.replaceChildren();
   const dot = document.createElement("span");
   dot.className = "dot" + (live ? " on" : "");
-  left.append(dot, live ? `${live} sessão(ões) ativa(s)` : "Pronto");
+  left.append(dot, live ? pl(live, "sessão ativa", "sessões ativas") : "Pronto");
   if (!activeTab) renderHome();
   $("st-right").textContent =
     (broadcast ? "\u26A0 BROADCAST ATIVO · " : "") +
@@ -1269,7 +1287,7 @@ function showAbout() {
     ver.className = "ver";
     ver.textContent = appVersion ? `Versão ${appVersion}` : "";
     const p1 = document.createElement("p");
-    p1.textContent = "Acesso a servidores por terminal (SSH) e arquivos (SFTP), no desktop e no navegador.";
+    p1.textContent = "Acesso a servidores por terminal (SSH) e arquivos (SFTP, FTP e FTPS), no desktop e no navegador.";
     const p2 = document.createElement("p");
     p2.style.color = "var(--muted)";
     p2.textContent = "Feito com Rust, Tauri, russh e xterm.js.";
@@ -1795,7 +1813,9 @@ function ago(ts) {
 }
 
 // Conecta direto a um servidor (cartao, recentes). Espera o cofre responder para usar a senha salva.
-async function connectHost(h) {
+let pendingFilesOpen = false;
+async function connectHost(h, openFiles = false) {
+  pendingFilesOpen = openFiles;
   await selectHost(h);
   form.requestSubmit();
 }
@@ -1851,6 +1871,219 @@ function avatarFor(name, live, group, icon) {
 const liveNames = () => new Set(tabs.filter((t) => !t.local && !t.closed && t.host).map((t) => t.host.name));
 const pl = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
+// ---------- ping, filtros, atividade e telemetria ----------
+const pingMap = new Map();
+const pingKey = (h) => `${h.host}:${h.port}`;
+let pingBusy = false;
+let srvFilter = "all"; // all | fav | online | ssh | ftp
+const activityLog = [];
+let telemTabId = null;
+
+function logActivity(kind, title, detail) {
+  activityLog.unshift({ kind, title, detail, ts: Date.now() });
+  if (activityLog.length > 15) activityLog.length = 15;
+  if (!activeTab) renderRecent();
+}
+
+async function refreshPings() {
+  if (pingBusy || !hosts.length) return;
+  pingBusy = true;
+  renderSrvFilters();
+  try {
+    const targets = hosts.map((h) => ({ host: h.host, port: Number(h.port) || 22 }));
+    const res = await invoke("host_ping", { targets });
+    for (const r of res || []) pingMap.set(`${r.host}:${r.port}`, r);
+  } catch { /* ignora erro transitorio de ping */ }
+  finally {
+    pingBusy = false;
+    renderList();
+  }
+}
+
+function sparklineSvg(values, color, maxVal, secondValues = null, secondColor = "#60a5fa") {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 160 42");
+  svg.setAttribute("preserveAspectRatio", "none");
+  svg.classList.add("telem-chart");
+  const drawSeries = (vals, stroke, fillAlpha) => {
+    const arr = vals.length >= 2 ? vals : [0, vals[0] || 0];
+    const peak = Math.max(maxVal || 0, ...arr, 1);
+    const pts = arr.map((v, i) => {
+      const x = (i / (arr.length - 1)) * 160;
+      const y = 39 - (Math.min(v, peak) / peak) * 34;
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    });
+    if (fillAlpha > 0) {
+      const area = document.createElementNS(ns, "polygon");
+      area.setAttribute("points", `0,42 ${pts.join(" ")} 160,42`);
+      area.setAttribute("fill", stroke);
+      area.setAttribute("fill-opacity", String(fillAlpha));
+      svg.appendChild(area);
+    }
+    const line = document.createElementNS(ns, "polyline");
+    line.setAttribute("points", pts.join(" "));
+    line.setAttribute("fill", "none");
+    line.setAttribute("stroke", stroke);
+    line.setAttribute("stroke-width", "1.8");
+    line.setAttribute("stroke-linecap", "round");
+    line.setAttribute("stroke-linejoin", "round");
+    svg.appendChild(line);
+  };
+  drawSeries(values, color, 0.16);
+  if (secondValues) drawSeries(secondValues, secondColor, 0.08);
+  return svg;
+}
+
+function renderTelemetryContent(container, tab, isHome) {
+  container.replaceChildren();
+  const m = tab.metrics;
+  const head = el("div", "telem-head");
+  const titleWrap = el("div", "telem-title");
+  titleWrap.append(
+    el("span", "state" + (tab.monPaused ? " wait" : "")),
+    el("h3", "", `Sessão Ativa — ${tab.title}`),
+    el("span", "telem-sub", m ? `(${m.os_name} · Uptime ${m.uptime})` : "(coletando métricas…)")
+  );
+  const actions = el("div", "telem-actions");
+  if (isHome) {
+    const bt = el("button", "", "Terminal");
+    bt.type = "button";
+    bt.addEventListener("click", () => activate(tab));
+    const bs = el("button", "", "SFTP");
+    bs.type = "button";
+    bs.addEventListener("click", () => { activate(tab); if (!tab.filesOpen) toggleFiles(tab); });
+    actions.append(bt, bs);
+  }
+  const bp = el("button", "", tab.monPaused ? "Retomar" : "Pausar");
+  bp.type = "button";
+  bp.addEventListener("click", () => {
+    tab.monPaused = !tab.monPaused;
+    if (!tab.monPaused) pollTabMetrics(tab);
+    renderTelemetryCard();
+    if (tab.monOpen) renderTelemetryContent(tab.monEl, tab, false);
+  });
+  actions.appendChild(bp);
+  head.append(titleWrap, actions);
+  container.appendChild(head);
+
+  if (!m) {
+    container.appendChild(el("div", "telem-sub", tab.monErr || "Aguardando primeira amostra via SSH…"));
+    return;
+  }
+
+  const grid = el("div", "telem-grid");
+  const cpuCard = el("div", "telem-card");
+  cpuCard.append(
+    (() => { const h = el("div", "telem-card-head"); h.append(el("span", "telem-card-k", "CPU"), el("span", "telem-card-v", `${m.cpu_pct.toFixed(0)}%`)); return h; })(),
+    sparklineSvg(tab.history.cpu, "#2dd4bf", 100),
+    el("div", "telem-card-s", `Load: ${m.load_avg}`)
+  );
+
+  const memPct = m.mem_total_bytes ? Math.round((m.mem_used_bytes / m.mem_total_bytes) * 100) : 0;
+  const memCard = el("div", "telem-card");
+  const memBar = el("div", "telem-bar" + (memPct >= 90 ? " danger" : memPct >= 80 ? " warn" : ""));
+  const memFill = el("div");
+  memFill.style.width = `${Math.min(100, memPct)}%`;
+  memBar.appendChild(memFill);
+  memCard.append(
+    (() => { const h = el("div", "telem-card-head"); h.append(el("span", "telem-card-k", "Memória RAM"), el("span", "telem-card-v", `${memPct}%`)); return h; })(),
+    sparklineSvg(tab.history.mem, "#a78bfa", 100),
+    memBar,
+    el("div", "telem-card-s", `${humanSize(m.mem_used_bytes)} / ${humanSize(m.mem_total_bytes)}` + (m.swap_total_bytes ? ` · Swap ${humanSize(m.swap_used_bytes)}` : ""))
+  );
+
+  const diskCard = el("div", "telem-card");
+  const topDisk = m.disks[0];
+  diskCard.append((() => { const h = el("div", "telem-card-head"); h.append(el("span", "telem-card-k", "Disco"), el("span", "telem-card-v", topDisk ? `${Math.round(topDisk.pct)}%` : "-")); return h; })());
+  for (const d of m.disks.slice(0, 3)) {
+    const row = el("div", "telem-bar-row");
+    const lbl = el("div", "telem-bar-lbl");
+    lbl.append(el("span", "", d.mount), el("span", "", `${humanSize(d.used_bytes)} / ${humanSize(d.total_bytes)}`));
+    const bar = el("div", "telem-bar" + (d.pct >= 90 ? " danger" : d.pct >= 80 ? " warn" : ""));
+    const fill = el("div");
+    fill.style.width = `${Math.min(100, d.pct).toFixed(0)}%`;
+    bar.appendChild(fill);
+    row.append(lbl, bar);
+    diskCard.appendChild(row);
+  }
+
+  const netPeak = Math.max(1024, ...tab.history.rx, ...tab.history.tx);
+  const netCard = el("div", "telem-card");
+  netCard.append(
+    (() => { const h = el("div", "telem-card-head"); h.append(el("span", "telem-card-k", "Rede RX / TX"), el("span", "telem-card-v", `${humanSize(m.rx_bps)}/s`)); return h; })(),
+    sparklineSvg(tab.history.rx, "#34d399", netPeak, tab.history.tx, "#60a5fa"),
+    el("div", "telem-card-s", `↓ ${humanSize(m.rx_bps)}/s · ↑ ${humanSize(m.tx_bps)}/s`)
+  );
+
+  grid.append(cpuCard, memCard, diskCard, netCard);
+  container.appendChild(grid);
+
+  if (m.top_processes && m.top_processes.length) {
+    const procs = el("div", "telem-procs");
+    procs.appendChild(el("div", "telem-procs-head", "Top Processos"));
+    const pgrid = el("div", "telem-procs-grid");
+    for (const p of m.top_processes.slice(0, 4)) {
+      const r = el("div", "telem-proc-row");
+      r.append(el("span", "", p.name), el("span", "", `${p.cpu_pct.toFixed(1)}% CPU`), el("span", "", `${p.mem_pct.toFixed(1)}% RAM`));
+      pgrid.appendChild(r);
+    }
+    procs.appendChild(pgrid);
+    container.appendChild(procs);
+  }
+}
+
+function renderTelemetryCard() {
+  const stack = $("telemetryCard");
+  if (!stack) return;
+  const sshTabs = tabs.filter((t) => t.id !== null && !t.closed && !t.local && !t.ftp);
+  if (!sshTabs.length) {
+    stack.hidden = true;
+    stack.replaceChildren();
+    return;
+  }
+  stack.hidden = false;
+  stack.replaceChildren();
+  for (const tab of sshTabs) {
+    const panel = el("section", "telem-panel");
+    renderTelemetryContent(panel, tab, true);
+    stack.appendChild(panel);
+  }
+}
+
+async function pollTabMetrics(tab) {
+  if (!tab || tab.id === null || tab.closed || tab.local || tab.ftp || tab.monPaused || tab._polling) return;
+  tab._polling = true;
+  try {
+    const m = await invoke("ssh_metrics", { id: tab.id });
+    tab.metrics = m;
+    tab.monErr = "";
+    const memPct = m.mem_total_bytes ? (m.mem_used_bytes / m.mem_total_bytes) * 100 : 0;
+    for (const [arr, v] of [[tab.history.cpu, m.cpu_pct], [tab.history.mem, memPct], [tab.history.rx, m.rx_bps], [tab.history.tx, m.tx_bps]]) {
+      arr.push(v);
+      if (arr.length > 24) arr.shift();
+    }
+    if (!activeTab) renderTelemetryCard();
+    if (tab.monOpen) renderTelemetryContent(tab.monEl, tab, false);
+  } catch (e) {
+    tab.monErr = String(e);
+  } finally {
+    tab._polling = false;
+  }
+}
+
+function toggleMonitor(tab) {
+  if (!tab || tab.local || tab.ftp) return;
+  tab.monOpen = !tab.monOpen;
+  tab.monEl.classList.toggle("open", tab.monOpen);
+  renderTabs();
+  if (tab.monOpen) {
+    renderTelemetryContent(tab.monEl, tab, false);
+    pollTabMetrics(tab);
+  }
+  requestAnimationFrame(() => tab.fit.fit());
+}
+
 function renderStats() {
   const box = $("stats");
   box.replaceChildren();
@@ -1862,16 +2095,17 @@ function renderStats() {
   const groups = new Set(hosts.map((h) => (h.group || "").trim()).filter(Boolean)).size;
   const cur = jobs.find((j) => j.state === "running");
   const tiles = [
-    ["Servidores salvos", hosts.length, `${pl(groups, "grupo", "grupos")} · ${pl(hosts.filter((h) => favorites.has(h.name)).length, "favorito", "favoritos")}`, false],
-    ["Sessões abertas", ssh, (local ? `${pl(local, "terminal local", "terminais locais")} · ` : "") + `reconexão ${autoReconnect ? "ligada" : "desligada"}`, ssh > 0],
+    ["Servidores salvos", hosts.length, `${pl(groups, "grupo", "grupos")} · ${pl(hosts.filter((h) => favorites.has(h.name)).length, "favorito", "favoritos")}`, false, () => { srvFilter = "all"; $("homeSearch").focus(); renderHome(); }],
+    ["Sessões abertas", ssh, (local ? `${pl(local, "terminal local", "terminais locais")} · ` : "") + `reconexão ${autoReconnect ? "ligada" : "desligada"}`, ssh > 0, () => { const t = tabs.find((x) => !x.closed); if (t) activate(t); else newConnection(); }],
     ["Transferências", running.length,
-      cur ? `${cur.name}${cur.total ? ` · ${Math.floor((cur.done / cur.total) * 100)}%` : ""}` : failed ? pl(failed, "com erro", "com erro") : "nenhuma em andamento", running.length > 0],
-    ["Snippets", snippets.length, "comandos salvos", false],
+      cur ? `${cur.name}${cur.total ? ` · ${Math.floor((cur.done / cur.total) * 100)}%` : ""}` : failed ? pl(failed, "com erro", "com erro") : "nenhuma em andamento", running.length > 0, () => { const t = tabs.find((x) => x.queue.length && !x.closed); if (t) { activate(t); if (!t.filesOpen) toggleFiles(t); } }],
+    ["Snippets", snippets.length, "comandos salvos", false, () => $("tabSnips").click()],
   ];
-  for (const [k, v, s, on] of tiles) {
+  for (const [k, v, s, on, onClick] of tiles) {
     const t = el("div", "stat" + (on ? " on" : ""));
     t.append(el("div", "k", k), el("div", "v", String(v)), el("div", "s", s));
     t.title = s;
+    t.addEventListener("click", onClick);
     box.appendChild(t);
   }
 }
@@ -1886,21 +2120,58 @@ function serverCard(h, live, last) {
   star.title = fav ? "Remover dos favoritos" : "Fixar nos favoritos";
   star.addEventListener("click", (e) => { e.stopPropagation(); toggleFavorite(h.name); });
   const meta = el("div", "meta");
+  const ping = pingMap.get(pingKey(h));
   if (live) meta.appendChild(el("span", "badge live", "conectado"));
+  if (ping) meta.appendChild(el("span", "badge " + (ping.online ? "ping" : "off"), ping.online ? `${ping.latency_ms}ms` : "offline"));
   if (h.protocol === "ftps") meta.appendChild(el("span", "badge", "FTPS"));
-  if (h.protocol === "ftp") { const b = el("span", "badge warn", "FTP"); b.title = "Sem criptografia"; meta.appendChild(b); }
+  else if (h.protocol === "ftp") { const b = el("span", "badge warn", "FTP"); b.title = "Sem criptografia"; meta.appendChild(b); }
+  else meta.appendChild(el("span", "badge", "SSH"));
   if (h.jump) meta.appendChild(el("span", "badge", `via ${h.jump}`));
   if (h.key_path) { const b = el("span", "badge", "chave"); b.title = h.key_path; meta.appendChild(b); }
   if (last) meta.appendChild(el("span", "when", ago(last)));
+  const acts = el("span", "meta-actions");
+  if (!isFtp(h)) {
+    const sftpBtn = el("button", "go-sftp", "SFTP");
+    sftpBtn.type = "button";
+    sftpBtn.title = "Conectar e abrir painel de arquivos SFTP";
+    sftpBtn.addEventListener("click", (e) => { e.stopPropagation(); connectHost(h, true); });
+    acts.appendChild(sftpBtn);
+  }
   const go = el("button", "go", "Conectar");
   go.type = "button";
-  go.addEventListener("click", (e) => { e.stopPropagation(); connectHost(h); });
-  meta.appendChild(go);
+  go.addEventListener("click", (e) => { e.stopPropagation(); connectHost(h, false); });
+  acts.appendChild(go);
+  meta.appendChild(acts);
   card.append(avatarFor(h.name, live, h.group, h.icon), info, star, meta);
   card.title = `${h.name} — clique para editar, duplo clique para conectar`;
   card.addEventListener("click", () => selectHost(h));
-  card.addEventListener("dblclick", () => connectHost(h));
+  card.addEventListener("dblclick", () => connectHost(h, false));
   return card;
+}
+
+function renderSrvFilters() {
+  const box = $("srvFilters");
+  if (!box) return;
+  box.replaceChildren();
+  const onlineCount = hosts.filter((h) => pingMap.get(pingKey(h))?.online).length;
+  const defs = [
+    ["all", "Todos"],
+    ["fav", "Favoritos"],
+    ["online", `Online (${onlineCount})`],
+    ["ssh", "SSH"],
+    ["ftp", "FTP/FTPS"],
+  ];
+  for (const [k, label] of defs) {
+    const b = el("button", "pill" + (srvFilter === k ? " on" : ""), label);
+    b.type = "button";
+    b.addEventListener("click", () => { srvFilter = k; renderServers(); renderSrvFilters(); });
+    box.appendChild(b);
+  }
+  const rp = el("button", "pill", pingBusy ? "Testando…" : "↻ Ping");
+  rp.type = "button";
+  rp.title = "Testar conectividade e latência dos servidores";
+  rp.addEventListener("click", () => refreshPings());
+  box.appendChild(rp);
 }
 
 function renderServers() {
@@ -1925,7 +2196,14 @@ function renderServers() {
     return;
   }
   const q = $("homeSearch").value.trim().toLowerCase();
-  const shown = hosts.filter((h) => !q || `${h.name} ${h.host} ${h.user} ${h.group || ""}`.toLowerCase().includes(q));
+  const shown = hosts.filter((h) => {
+    if (q && !`${h.name} ${h.host} ${h.user} ${h.group || ""}`.toLowerCase().includes(q)) return false;
+    if (srvFilter === "fav") return favorites.has(h.name);
+    if (srvFilter === "online") return !!pingMap.get(pingKey(h))?.online;
+    if (srvFilter === "ssh") return !isFtp(h);
+    if (srvFilter === "ftp") return isFtp(h);
+    return true;
+  });
   if (!shown.length) {
     grid.appendChild(el("div", "empty-state", `Nenhum servidor encontrado para "${$("homeSearch").value.trim()}".`));
     return;
@@ -1981,13 +2259,23 @@ function renderRecent() {
   const ul = $("recent");
   ul.replaceChildren();
   const recent = recents.slice(0, RECENT_SHOWN);
-  $("clearRecent").hidden = !recent.length;
-  if (!recent.length) {
-    ul.appendChild(el("li", "empty", "Nenhuma conexão ainda. Suas últimas sessões aparecem aqui."));
+  $("clearRecent").hidden = !recent.length && !activityLog.length;
+  if (!recent.length && !activityLog.length) {
+    ul.appendChild(el("li", "empty", "Nenhuma atividade ainda. Suas conexões e transferências aparecem aqui."));
     return;
   }
+  for (const act of activityLog.slice(0, 4)) {
+    const li = el("li");
+    const st = el("span", "state" + (act.kind === "sftp" ? " wait" : ""));
+    const info = el("div", "li-info");
+    info.append(el("div", "li-name", act.title), el("small", "", act.detail));
+    li.append(st, info, el("span", "when", ago(act.ts)));
+    ul.appendChild(li);
+  }
   const live = liveNames();
+  const seenAct = new Set(activityLog.slice(0, 4).map((a) => a.title));
   for (const r of recent) {
+    if (seenAct.has(r.name)) continue;
     const li = el("li");
     const info = el("div", "li-info");
     info.append(el("div", "li-name", r.name),
@@ -2009,9 +2297,11 @@ function renderRecent() {
 
 function renderHome() {
   if (!homeReady) return;
-  $("heroSub").textContent = `${appVersion ? `v${appVersion} · ` : ""}Acesso a servidores por terminal e SFTP`;
+  $("heroSub").textContent = `${appVersion ? `v${appVersion} · ` : ""}Acesso a servidores por terminal, SFTP e FTP/FTPS`;
   renderStats();
+  renderSrvFilters();
   renderServers();
+  renderTelemetryCard();
   renderLive();
   renderRecent();
   const keys = $("homeKeys");
@@ -2036,8 +2326,17 @@ $("homeImport").addEventListener("click", () => $("file").click());
 if (isTauri) $("homeLocal").addEventListener("click", () => openLocal("powershell", "PowerShell"));
 else $("homeLocal").style.display = "none"; // terminal local so no desktop
 setInterval(() => { // troca a dica e atualiza "ha X min" enquanto a tela inicial esta visivel
-  if (!activeTab) { tipIndex = (tipIndex + 1) % TIPS.length; renderHome(); }
+  if (!activeTab) { tipIndex = (tipIndex + 1) % TIPS.length; renderHome(); refreshPings(); }
 }, 30000);
+setInterval(() => {
+  const sshTabs = tabs.filter((t) => t.id !== null && !t.closed && !t.local && !t.ftp && !t.monPaused);
+  if (!sshTabs.length) return;
+  if (!activeTab) {
+    for (const t of sshTabs) pollTabMetrics(t);
+  } else if (activeTab.monOpen) {
+    pollTabMetrics(activeTab);
+  }
+}, 2500);
 
 // ---------- menu e atalhos ----------
 // Em janelas estreitas a barra lateral comeca recolhida (o menu Exibir a abre).
@@ -2328,10 +2627,16 @@ async function openConnection(h, password) {
     for (const chunk of pending.get(id) || []) tab.term.write(chunk);
     pending.delete(id);
     if (tab.ftp) loadFiles(tab, null);
+    else if (pendingFilesOpen) { pendingFilesOpen = false; toggleFiles(tab); }
     persistTabs();
     addRecent(h);
+    logActivity("connect", h.name, `Conectado · ${h.user}@${h.host}:${h.port}`);
+    if (!tab.ftp) {
+      pollTabMetrics(tab).then(() => setTimeout(() => pollTabMetrics(tab), 900));
+    }
     return true;
   } catch (err) {
+    pendingFilesOpen = false;
     removeTab(tab);
     activate(null);
     msg(`${h.name}: ${err}`, true);
@@ -2455,6 +2760,7 @@ async function boot() {
   renderHome();
   try { showMigration(await invoke("migration_report"), browserItems); } catch { showMigration(null, browserItems); }
   await loadHosts();
+  refreshPings();
   await restoreTabs();
 }
 boot();

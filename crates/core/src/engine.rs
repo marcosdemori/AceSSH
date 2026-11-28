@@ -99,6 +99,59 @@ pub struct ConnectArgs {
     pub protocol: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub struct PingTarget {
+    pub host: String,
+    pub port: u16,
+}
+
+#[derive(Serialize)]
+pub struct PingResult {
+    pub host: String,
+    pub port: u16,
+    pub online: bool,
+    pub latency_ms: Option<u32>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct DiskMetric {
+    pub mount: String,
+    pub used_bytes: u64,
+    pub total_bytes: u64,
+    pub pct: f32,
+}
+
+#[derive(Serialize, Clone)]
+pub struct ProcessMetric {
+    pub name: String,
+    pub cpu_pct: f32,
+    pub mem_pct: f32,
+}
+
+#[derive(Serialize, Clone)]
+pub struct ServerMetrics {
+    pub os_name: String,
+    pub uptime: String,
+    pub load_avg: String,
+    pub cpu_pct: f32,
+    pub mem_used_bytes: u64,
+    pub mem_total_bytes: u64,
+    pub swap_used_bytes: u64,
+    pub swap_total_bytes: u64,
+    pub rx_bps: u64,
+    pub tx_bps: u64,
+    pub disks: Vec<DiskMetric>,
+    pub top_processes: Vec<ProcessMetric>,
+}
+
+struct MetricPrev {
+    at: Instant,
+    cpu_total: u64,
+    cpu_idle: u64,
+    rx_bytes: u64,
+    tx_bytes: u64,
+}
+
 #[derive(Serialize)]
 pub struct Listing {
     pub path: String,
@@ -113,7 +166,7 @@ pub struct ImportSummary {
 }
 
 struct Conn {
-    session: SshSession,
+    session: Arc<SshSession>,
     writer: ShellWriter,
 }
 
@@ -139,6 +192,8 @@ pub struct Engine {
     sftps: Mutex<HashMap<u32, Arc<Sftp>>>,
     /// Sessoes FTP/FTPS (so painel de arquivos, sem terminal).
     ftps: Mutex<HashMap<u32, Arc<FtpClient>>>,
+    /// Amostra anterior de CPU/rede por sessao para calcular deltas.
+    metrics_prev: std::sync::Mutex<HashMap<u32, MetricPrev>>,
 }
 
 fn s<E: std::fmt::Display>(e: E) -> String {
@@ -172,6 +227,7 @@ impl Engine {
             conns: Mutex::new(HashMap::new()),
             sftps: Mutex::new(HashMap::new()),
             ftps: Mutex::new(HashMap::new()),
+            metrics_prev: std::sync::Mutex::new(HashMap::new()),
         }))
     }
 
@@ -316,7 +372,7 @@ impl Engine {
         let (mut reader, writer) = session.open_shell(args.cols, args.rows).await.map_err(s)?;
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-        self.conns.lock().await.insert(id, Conn { session, writer });
+        self.conns.lock().await.insert(id, Conn { session: Arc::new(session), writer });
 
         let me = self.clone();
         tokio::spawn(async move {
@@ -570,6 +626,7 @@ impl Engine {
 
     pub async fn close(&self, id: u32) {
         self.logs.lock().unwrap().remove(&id);
+        self.metrics_prev.lock().unwrap().remove(&id);
         if let Some(list) = self.tunnels.lock().unwrap().remove(&id) {
             for (_, task) in list {
                 task.abort();
@@ -802,6 +859,243 @@ impl Engine {
             .await
             .map_err(s)
     }
+
+    // ---------- telemetria e ping ----------
+    /// Testa conectividade TCP e latencia (ms) para uma lista de servidores em paralelo.
+    pub async fn host_ping(&self, targets: Vec<PingTarget>) -> Vec<PingResult> {
+        let mut set = tokio::task::JoinSet::new();
+        for t in targets {
+            set.spawn(async move {
+                let start = Instant::now();
+                let addr = format!("{}:{}", t.host.trim(), t.port);
+                let ok = matches!(
+                    tokio::time::timeout(Duration::from_millis(1500), tokio::net::TcpStream::connect(&addr)).await,
+                    Ok(Ok(_))
+                );
+                PingResult {
+                    host: t.host,
+                    port: t.port,
+                    online: ok,
+                    latency_ms: if ok { Some(start.elapsed().as_millis().max(1) as u32) } else { None },
+                }
+            });
+        }
+        let mut out = Vec::new();
+        while let Some(res) = set.join_next().await {
+            if let Ok(r) = res {
+                out.push(r);
+            }
+        }
+        out
+    }
+
+    /// Coleta metricas do servidor remoto via SSH (sem agente) e calcula CPU% / taxa de rede.
+    pub async fn ssh_metrics(&self, id: u32) -> Result<ServerMetrics, String> {
+        let session = {
+            let conns = self.conns.lock().await;
+            conns.get(&id).ok_or("sessao inexistente")?.session.clone()
+        };
+        const CMD: &str = concat!(
+            "sh -c '",
+            "echo \"===OS===\"; ",
+            "if [ -r /etc/os-release ]; then grep -m1 \"^PRETTY_NAME=\" /etc/os-release | cut -d= -f2- | tr -d \"\\\"\"; else uname -sr; fi; ",
+            "echo \"===UP===\"; ",
+            "uptime -p 2>/dev/null || awk \"{d=int(\\$1/86400);h=int((\\$1%86400)/3600);m=int((\\$1%3600)/60); if(d>0) printf \\\"%dd %dh\\\",d,h; else printf \\\"%dh %dm\\\",h,m}\" /proc/uptime 2>/dev/null; ",
+            "echo \"===LOAD===\"; ",
+            "cat /proc/loadavg 2>/dev/null; ",
+            "echo \"===CPU===\"; ",
+            "head -n1 /proc/stat 2>/dev/null; ",
+            "echo \"===MEM===\"; ",
+            "grep -E \"^(MemTotal|MemAvailable|MemFree|Buffers|Cached|SwapTotal|SwapFree):\" /proc/meminfo 2>/dev/null; ",
+            "echo \"===DISK===\"; ",
+            "df -P -B1 / /var 2>/dev/null || df -P -k / 2>/dev/null; ",
+            "echo \"===NET===\"; ",
+            "cat /proc/net/dev 2>/dev/null; ",
+            "echo \"===PROC===\"; ",
+            "(ps -eo comm,%cpu,%mem --sort=-%cpu 2>/dev/null || ps -eo comm,%cpu,%mem 2>/dev/null) | head -n 6",
+            "'"
+        );
+        let raw = session.exec_command(CMD, Duration::from_secs(4)).await.map_err(s)?;
+        let now = Instant::now();
+        let mut prev_map = self.metrics_prev.lock().unwrap();
+        let prev = prev_map.get(&id);
+        let (metrics, cur) = parse_metrics(&raw, prev, now);
+        prev_map.insert(id, cur);
+        Ok(metrics)
+    }
+}
+
+fn parse_metrics(raw: &str, prev: Option<&MetricPrev>, now: Instant) -> (ServerMetrics, MetricPrev) {
+    let mut section = "";
+    let mut os_name = String::new();
+    let mut uptime_raw = String::new();
+    let mut load_avg = String::new();
+    let mut cpu_total: u64 = 0;
+    let mut cpu_idle: u64 = 0;
+    let mut mem_total_kb: u64 = 0;
+    let mut mem_avail_kb: Option<u64> = None;
+    let mut mem_free_kb: u64 = 0;
+    let mut buffers_kb: u64 = 0;
+    let mut cached_kb: u64 = 0;
+    let mut swap_total_kb: u64 = 0;
+    let mut swap_free_kb: u64 = 0;
+    let mut disks: Vec<DiskMetric> = Vec::new();
+    let mut disk_is_kb = false;
+    let mut rx_bytes: u64 = 0;
+    let mut tx_bytes: u64 = 0;
+    let mut top_processes: Vec<ProcessMetric> = Vec::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("===") && trimmed.ends_with("===") {
+            section = trimmed;
+            continue;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        match section {
+            "===OS===" => {
+                if os_name.is_empty() {
+                    os_name = trimmed.to_string();
+                }
+            }
+            "===UP===" => {
+                if uptime_raw.is_empty() {
+                    uptime_raw = trimmed.to_string();
+                }
+            }
+            "===LOAD===" => {
+                let parts: Vec<&str> = trimmed.split_whitespace().take(3).collect();
+                if !parts.is_empty() {
+                    load_avg = parts.join(", ");
+                }
+            }
+            "===CPU===" => {
+                if trimmed.starts_with("cpu ") {
+                    let nums: Vec<u64> = trimmed
+                        .split_whitespace()
+                        .skip(1)
+                        .filter_map(|x| x.parse::<u64>().ok())
+                        .collect();
+                    if nums.len() >= 4 {
+                        cpu_total = nums.iter().sum();
+                        cpu_idle = nums[3] + nums.get(4).copied().unwrap_or(0);
+                    }
+                }
+            }
+            "===MEM===" => {
+                let mut parts = trimmed.split_whitespace();
+                let key = parts.next().unwrap_or("");
+                let val = parts.next().and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
+                match key {
+                    "MemTotal:" => mem_total_kb = val,
+                    "MemAvailable:" => mem_avail_kb = Some(val),
+                    "MemFree:" => mem_free_kb = val,
+                    "Buffers:" => buffers_kb = val,
+                    "Cached:" => cached_kb = val,
+                    "SwapTotal:" => swap_total_kb = val,
+                    "SwapFree:" => swap_free_kb = val,
+                    _ => {}
+                }
+            }
+            "===DISK===" => {
+                if trimmed.starts_with("Filesystem") {
+                    disk_is_kb = trimmed.contains("1024-blocks") || trimmed.contains("1K-blocks");
+                    continue;
+                }
+                let cols: Vec<&str> = trimmed.split_whitespace().collect();
+                if cols.len() >= 6 {
+                    let mult = if disk_is_kb { 1024 } else { 1 };
+                    let total = cols[1].parse::<u64>().unwrap_or(0).saturating_mul(mult);
+                    let used = cols[2].parse::<u64>().unwrap_or(0).saturating_mul(mult);
+                    let mount = cols[5].to_string();
+                    if total > 0 && !disks.iter().any(|d| d.mount == mount) {
+                        let pct = (used as f64 / total as f64 * 100.0) as f32;
+                        disks.push(DiskMetric { mount, used_bytes: used, total_bytes: total, pct });
+                    }
+                }
+            }
+            "===NET===" => {
+                if let Some((iface, rest)) = trimmed.split_once(':') {
+                    let iface = iface.trim();
+                    if iface != "lo" && !iface.is_empty() {
+                        let cols: Vec<u64> = rest
+                            .split_whitespace()
+                            .filter_map(|x| x.parse::<u64>().ok())
+                            .collect();
+                        if cols.len() >= 9 {
+                            rx_bytes = rx_bytes.saturating_add(cols[0]);
+                            tx_bytes = tx_bytes.saturating_add(cols[8]);
+                        }
+                    }
+                }
+            }
+            "===PROC===" => {
+                if trimmed.starts_with("COMMAND") || trimmed.starts_with("COMM") {
+                    continue;
+                }
+                let cols: Vec<&str> = trimmed.split_whitespace().collect();
+                if cols.len() >= 3 && top_processes.len() < 5 {
+                    let name = cols[0].to_string();
+                    let cpu_pct = cols[1].replace(',', ".").parse::<f32>().unwrap_or(0.0);
+                    let mem_pct = cols[2].replace(',', ".").parse::<f32>().unwrap_or(0.0);
+                    top_processes.push(ProcessMetric { name, cpu_pct, mem_pct });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let uptime = uptime_raw
+        .strip_prefix("up ")
+        .unwrap_or(&uptime_raw)
+        .replace(" days", "d")
+        .replace(" day", "d")
+        .replace(" hours", "h")
+        .replace(" hour", "h")
+        .replace(" minutes", "m")
+        .replace(" minute", "m")
+        .replace(", ", " ");
+
+    let avail_kb = mem_avail_kb.unwrap_or_else(|| mem_free_kb + buffers_kb + cached_kb);
+    let mem_used_bytes = mem_total_kb.saturating_sub(avail_kb).saturating_mul(1024);
+    let mem_total_bytes = mem_total_kb.saturating_mul(1024);
+    let swap_used_bytes = swap_total_kb.saturating_sub(swap_free_kb).saturating_mul(1024);
+    let swap_total_bytes = swap_total_kb.saturating_mul(1024);
+
+    let (cpu_pct, rx_bps, tx_bps) = if let Some(p) = prev {
+        let dt = now.duration_since(p.at).as_secs_f64().max(0.1);
+        let d_total = cpu_total.saturating_sub(p.cpu_total);
+        let d_idle = cpu_idle.saturating_sub(p.cpu_idle);
+        let cpu = if d_total > 0 {
+            ((d_total.saturating_sub(d_idle)) as f64 / d_total as f64 * 100.0).clamp(0.0, 100.0) as f32
+        } else {
+            0.0
+        };
+        let rx = (rx_bytes.saturating_sub(p.rx_bytes) as f64 / dt) as u64;
+        let tx = (tx_bytes.saturating_sub(p.tx_bytes) as f64 / dt) as u64;
+        (cpu, rx, tx)
+    } else {
+        (0.0, 0, 0)
+    };
+
+    let metrics = ServerMetrics {
+        os_name: if os_name.is_empty() { "Linux".into() } else { os_name },
+        uptime: if uptime.is_empty() { "-".into() } else { uptime },
+        load_avg: if load_avg.is_empty() { "-".into() } else { load_avg },
+        cpu_pct,
+        mem_used_bytes,
+        mem_total_bytes,
+        swap_used_bytes,
+        swap_total_bytes,
+        rx_bps,
+        tx_bps,
+        disks,
+        top_processes,
+    };
+    let cur = MetricPrev { at: now, cpu_total, cpu_idle, rx_bytes, tx_bytes };
+    (metrics, cur)
 }
 
 #[cfg(test)]
