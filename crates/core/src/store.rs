@@ -22,7 +22,7 @@ use crate::snippets::Snippet;
 pub const DB_FILE: &str = "acessh.db";
 
 /// Versao do esquema (PRAGMA user_version). Suba ao mudar as tabelas.
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 
 const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS hosts (
@@ -124,18 +124,20 @@ fn host_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SavedHost> {
         key_path: r.get("key_path")?,
         group: r.get("grp")?,
         jump: r.get("jump")?,
+        // A tabela de recentes nao tem a coluna (o icone vem do servidor salvo).
+        icon: r.get::<_, Option<String>>("icon").ok().flatten(),
     })
 }
 
 /// Insere ou substitui pelo nome (mantem a posicao original na lista).
 fn upsert_host_tx(tx: &Transaction<'_>, h: &SavedHost) -> rusqlite::Result<()> {
     tx.execute(
-        "INSERT INTO hosts (name, host, port, user, key_path, grp, jump)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        "INSERT INTO hosts (name, host, port, user, key_path, grp, jump, icon)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(name) DO UPDATE SET host = excluded.host, port = excluded.port,
              user = excluded.user, key_path = excluded.key_path, grp = excluded.grp,
-             jump = excluded.jump",
-        params![h.name, h.host, h.port, h.user, h.key_path, h.group, h.jump],
+             jump = excluded.jump, icon = excluded.icon",
+        params![h.name, h.host, h.port, h.user, h.key_path, h.group, h.jump, crate::hosts::sanitize_icon(h.icon.clone())],
     )?;
     Ok(())
 }
@@ -199,6 +201,10 @@ impl Store {
         }
         if version < 1 {
             conn.execute_batch(SCHEMA_V1).map_err(s)?;
+        }
+        if version < 2 {
+            // v2: icone por servidor (galeria ou imagem pequena).
+            conn.execute_batch("ALTER TABLE hosts ADD COLUMN icon TEXT;").map_err(s)?;
         }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(s)?;
         let store = Store { conn: Mutex::new(conn), path, migration: Mutex::new(None) };
@@ -299,7 +305,7 @@ impl Store {
     pub fn list_hosts(&self) -> Result<Vec<SavedHost>, String> {
         let conn = self.lock();
         let mut st = conn
-            .prepare("SELECT name, host, port, user, key_path, grp, jump FROM hosts ORDER BY rowid")
+            .prepare("SELECT name, host, port, user, key_path, grp, jump, icon FROM hosts ORDER BY rowid")
             .map_err(s)?;
         let rows = st.query_map([], host_from_row).map_err(s)?;
         rows.collect::<Result<_, _>>().map_err(s)
@@ -485,6 +491,7 @@ mod tests {
             key_path: None,
             group: Some("Prod".into()),
             jump: None,
+            icon: None,
         }
     }
 
@@ -549,6 +556,44 @@ mod tests {
         st.delete_host("b").unwrap();
         assert!(st.favorites().unwrap().is_empty());
         assert_eq!(st.list_hosts().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn icone_e_gravado_e_validado() {
+        let dir = tmp("icone");
+        let st = Store::open(&dir).unwrap();
+        let mut a = h("a", 22);
+        a.icon = Some("g:database".into());
+        let mut b = h("b", 22);
+        b.icon = Some("javascript:alert(1)".into()); // invalido: grava sem icone
+        st.upsert_hosts(&[a, b]).unwrap();
+        let list = st.list_hosts().unwrap();
+        assert_eq!(list[0].icon.as_deref(), Some("g:database"));
+        assert_eq!(list[1].icon, None);
+        // recentes continuam funcionando sem a coluna
+        st.add_recent(&list[0], 1).unwrap();
+        assert_eq!(st.recents().unwrap()[0].host.icon, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn banco_v1_ganha_coluna_icon() {
+        let dir = tmp("v1");
+        {
+            let c = Connection::open(dir.join(DB_FILE)).unwrap();
+            c.execute_batch(SCHEMA_V1).unwrap();
+            c.execute("INSERT INTO hosts (name, host, port, user) VALUES ('velho', 'h', 22, 'u')", []).unwrap();
+            c.pragma_update(None, "user_version", 1).unwrap();
+        }
+        let st = Store::open(&dir).unwrap();
+        let list = st.list_hosts().unwrap();
+        assert_eq!(list[0].name, "velho");
+        assert_eq!(list[0].icon, None);
+        let mut v = list[0].clone();
+        v.icon = Some("g:cloud".into());
+        st.upsert_hosts(&[v]).unwrap();
+        assert_eq!(st.list_hosts().unwrap()[0].icon.as_deref(), Some("g:cloud"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -16,6 +16,31 @@ pub struct SavedHost {
     /// Nome de outro servidor salvo usado como intermediario (jump host).
     #[serde(default)]
     pub jump: Option<String>,
+    /// Icone do servidor: `g:<nome>` (galeria da interface) ou uma imagem
+    /// `data:image/png;base64,...` ja reduzida pela interface. `None` = letra do nome.
+    #[serde(default)]
+    pub icon: Option<String>,
+}
+
+/// Tamanho maximo do icone em imagem (texto base64). A interface reduz para 64x64 PNG,
+/// que fica bem abaixo disso; o limite so impede que um arquivo importado encha o banco.
+pub const MAX_ICON_LEN: usize = 48 * 1024;
+
+/// Aceita so os formatos que a interface sabe desenhar com seguranca.
+/// Icone invalido vira `None` (o servidor continua salvo, com a letra do nome).
+pub fn sanitize_icon(icon: Option<String>) -> Option<String> {
+    let icon = icon?.trim().to_string();
+    if let Some(name) = icon.strip_prefix("g:") {
+        let ok = !name.is_empty() && name.len() <= 32 && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+        return ok.then_some(icon);
+    }
+    if let Some(b64) = icon.strip_prefix("data:image/png;base64,") {
+        let ok = icon.len() <= MAX_ICON_LEN
+            && !b64.is_empty()
+            && b64.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/' || c == b'=');
+        return ok.then_some(icon);
+    }
+    None
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -94,6 +119,7 @@ pub fn parse_mobaxterm(text: &str) -> ImportResult {
             key_path,
             group: group.clone(),
             jump: None,
+            icon: None,
         });
     }
     out
@@ -141,6 +167,7 @@ pub fn parse_ssh_config(text: &str) -> ImportResult {
                 key_path: b.key.clone(),
                 group: None,
                 jump: b.jump.clone(),
+                icon: None,
             });
         }
     }
@@ -215,6 +242,7 @@ mod tests {
                 key_path: Some("D:\\chaves\\k.ppk".into()),
                 group: None,
                 jump: None,
+                icon: None,
             }]
         );
     }
@@ -225,6 +253,17 @@ mod tests {
         let r = parse_mobaxterm(txt);
         assert_eq!(r.hosts[0].group.as_deref(), Some("Clientes / Hostinger"));
         assert_eq!(r.hosts[1].group, None);
+    }
+
+    #[test]
+    fn icone_so_aceita_formatos_conhecidos() {
+        assert_eq!(sanitize_icon(Some("g:database".into())).as_deref(), Some("g:database"));
+        assert_eq!(sanitize_icon(Some("data:image/png;base64,iVBORw0KGgo=".into())).as_deref(), Some("data:image/png;base64,iVBORw0KGgo="));
+        assert_eq!(sanitize_icon(Some("g:<script>".into())), None);
+        assert_eq!(sanitize_icon(Some("data:image/svg+xml;base64,PHN2Zz4=".into())), None);
+        assert_eq!(sanitize_icon(Some("javascript:alert(1)".into())), None);
+        assert_eq!(sanitize_icon(Some(format!("data:image/png;base64,{}", "A".repeat(MAX_ICON_LEN)))), None);
+        assert_eq!(sanitize_icon(None), None);
     }
 
     #[test]

@@ -102,6 +102,18 @@ function confirmDialog(title, message, okText = "Confirmar", danger = false, foc
 }
 
 // ---------- servidores salvos ----------
+// Tom do avatar por grupo (classes g1..g6 no CSS). Sem grupo: verde-agua padrao.
+// Grupos em ordem alfabetica recebem tons diferentes ate o sexto; depois repetem.
+function groupTone(group) {
+  const g = (group || "").trim();
+  if (!g) return "";
+  const names = [...new Set(hosts.map((h) => (h.group || "").trim()).filter(Boolean))]
+    .sort((a, b) => a.localeCompare(b, "pt-BR", { sensitivity: "base" }));
+  let i = names.indexOf(g);
+  if (i < 0) { i = 0; for (const c of g) i = (i * 31 + c.charCodeAt(0)) >>> 0; } // grupo de um recente nao salvo
+  return `g${(i % 6) + 1}`;
+}
+
 function renderList() {
   const ul = $("list");
   ul.replaceChildren();
@@ -120,8 +132,8 @@ function renderList() {
   const addHost = (h) => {
     const li = document.createElement("li"); // textContent: nomes vem de arquivo importado
     const av = document.createElement("span");
-    av.className = "avatar";
-    av.textContent = (h.name.trim()[0] || "?").toUpperCase();
+    av.className = `avatar ${groupTone(h.group)}`;
+    fillAvatar(av, h.name, h.icon);
     const info = document.createElement("div");
     info.className = "li-info";
     const name = document.createElement("div");
@@ -215,6 +227,8 @@ function selectHost(h) {
   $("user").value = h.user;
   $("key").value = h.key_path || "";
   $("group").value = h.group || "";
+  formIcon = h.icon || null;
+  refreshIconPick();
   $("password").value = "";
   renderList();
   $("jump").value = h.jump || "";
@@ -232,6 +246,165 @@ function selectHost(h) {
   });
 }
 
+// ---------- icones dos servidores ----------
+// Galeria propria (tracos simples, desenhados na cor do grupo) ou imagem enviada pelo
+// usuario, reduzida aqui para 64x64 PNG antes de gravar. O valor salvo e "g:<nome>" ou
+// "data:image/png;base64,..."; o backend recusa qualquer outra coisa.
+const ICONS = {
+  server: ["Servidor", '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/>'],
+  database: ["Banco de dados", '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>'],
+  cloud: ["Nuvem", '<path d="M7 18h10a4 4 0 0 0 .5-7.97A6 6 0 0 0 6.1 9.2 4.5 4.5 0 0 0 7 18z"/>'],
+  web: ["Web", '<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3c2.5 2.7 3.8 5.7 3.8 9s-1.3 6.3-3.8 9c-2.5-2.7-3.8-5.7-3.8-9S9.5 5.7 12 3z"/>'],
+  container: ["Container", '<path d="M21 8l-9-5-9 5 9 5 9-5z"/><path d="M3 8v8l9 5 9-5V8"/><path d="M12 13v8"/>'],
+  terminal: ["Terminal", '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3"/><path d="M13 15h4"/>'],
+  desktop: ["Computador", '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8"/><path d="M12 16v4"/>'],
+  chip: ["Placa / IoT", '<rect x="7" y="7" width="10" height="10" rx="1"/><path d="M10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4"/>'],
+  router: ["Rede / roteador", '<rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 17h.01M11 17h.01"/><path d="M8.5 10.5a5 5 0 0 1 7 0"/><path d="M6 8a8.5 8.5 0 0 1 12 0"/>'],
+  shield: ["Firewall / segurança", '<path d="M12 3l8 3v6c0 4.5-3.4 8.3-8 9-4.6-.7-8-4.5-8-9V6l8-3z"/>'],
+  storage: ["Armazenamento", '<rect x="3" y="13" width="18" height="7" rx="2"/><path d="M5 13l2.5-8h9L19 13"/><path d="M7 16.5h.01"/>'],
+  code: ["Desenvolvimento", '<path d="M8 8l-4 4 4 4"/><path d="M16 8l4 4-4 4"/><path d="M14 5l-4 14"/>'],
+  mail: ["E-mail", '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 7l9 6 9-6"/>'],
+  home: ["Casa / local", '<path d="M3 11l9-7 9 7"/><path d="M5 10v10h14V10"/><path d="M10 20v-6h4v6"/>'],
+  lock: ["Restrito", '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>'],
+  monitor: ["Monitoramento", '<path d="M3 12h4l3-8 4 16 3-8h4"/>'],
+  bolt: ["Produção / crítico", '<path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z"/>'],
+  config: ["Configuração", '<path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/>'],
+};
+const IMG_PREFIX = "data:image/png;base64,";
+
+// Desenha o conteudo do avatar: icone da galeria, imagem ou a inicial do nome.
+// innerHTML so recebe as strings fixas de ICONS (nunca texto do usuario).
+function fillAvatar(av, name, icon) {
+  av.replaceChildren();
+  av.classList.remove("has-img");
+  const g = typeof icon === "string" && icon.startsWith("g:") ? ICONS[icon.slice(2)] : null;
+  if (g) {
+    av.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${g[1]}</svg>`;
+  } else if (typeof icon === "string" && icon.startsWith(IMG_PREFIX)) {
+    const img = document.createElement("img");
+    img.src = icon;
+    img.alt = "";
+    av.appendChild(img);
+    av.classList.add("has-img");
+  } else {
+    av.textContent = ((name || "").trim()[0] || "?").toUpperCase();
+  }
+}
+
+// Reduz a imagem escolhida para 64x64 PNG (sem cortar: logos ficam inteiros).
+async function imageToIcon(file) {
+  if (file.size > 5 * 1024 * 1024) throw new Error("imagem muito grande (máximo 5 MB)");
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const S = 64;
+    const c = document.createElement("canvas");
+    c.width = S;
+    c.height = S;
+    const ctx = c.getContext("2d");
+    const w = img.naturalWidth || S;
+    const h = img.naturalHeight || S;
+    const k = Math.min(S / w, S / h);
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(img, (S - w * k) / 2, (S - h * k) / 2, w * k, h * k);
+    const data = c.toDataURL("image/png");
+    if (!data.startsWith(IMG_PREFIX) || data.length > 48 * 1024) throw new Error("não foi possível converter a imagem");
+    return data;
+  } catch (e) {
+    throw new Error(e instanceof Error && e.message.startsWith("imagem") ? e.message : "não foi possível ler essa imagem");
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+// Janela de escolha. Resolve com o novo valor (null = sem icone) ou undefined (cancelado).
+function pickIcon(current, name, group) {
+  return new Promise((resolve) => {
+    const back = document.createElement("div");
+    back.className = "modal-back";
+    const box = document.createElement("div");
+    box.className = "modal modal-wide";
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-modal", "true");
+    const h = document.createElement("h3");
+    h.textContent = "Ícone do servidor";
+    const hint = document.createElement("p");
+    hint.className = "icon-hint";
+    hint.textContent = "Os ícones da galeria usam a cor do grupo. Depois de escolher, clique em Salvar no formulário.";
+    const grid = document.createElement("div");
+    grid.className = "icon-grid";
+    const tone = groupTone(group);
+    const done = (v) => { document.removeEventListener("keydown", onKey, true); back.remove(); resolve(v); };
+    const onKey = (e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); done(undefined); } };
+    for (const [key, [label]] of Object.entries(ICONS)) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "icon-opt" + (current === `g:${key}` ? " on" : "");
+      b.title = label;
+      b.setAttribute("aria-label", label);
+      const av = document.createElement("span");
+      av.className = `avatar ${tone}`.trim();
+      fillAvatar(av, name, `g:${key}`);
+      b.appendChild(av);
+      b.addEventListener("click", () => done(`g:${key}`));
+      grid.appendChild(b);
+    }
+    const extra = document.createElement("div");
+    extra.className = "icon-extra";
+    const file = Object.assign(document.createElement("input"), { type: "file", accept: "image/png,image/jpeg,image/webp,image/gif,image/svg+xml", hidden: true });
+    const up = mkBtn("Enviar imagem…", "PNG, JPG, WebP, GIF ou SVG; reduzida para 64×64");
+    up.addEventListener("click", () => file.click());
+    file.addEventListener("change", async () => {
+      const f = file.files[0];
+      file.value = "";
+      if (!f) return;
+      try { done(await imageToIcon(f)); } catch (e) { hint.textContent = String(e.message || e); hint.style.color = "var(--danger)"; }
+    });
+    const none = mkBtn("Sem ícone (letra)", "Volta a mostrar a inicial do nome");
+    none.addEventListener("click", () => done(null));
+    extra.append(up, none, file);
+    if (current && current.startsWith(IMG_PREFIX)) {
+      const cur = document.createElement("span");
+      cur.className = `avatar ${tone}`.trim();
+      fillAvatar(cur, name, current);
+      cur.title = "Imagem atual";
+      extra.prepend(cur);
+    }
+    const btns = document.createElement("div");
+    btns.className = "modal-btns";
+    const cancel = mkBtn("Cancelar");
+    cancel.addEventListener("click", () => done(undefined));
+    btns.appendChild(cancel);
+    box.append(h, hint, grid, extra, btns);
+    back.appendChild(box);
+    document.body.appendChild(back);
+    document.addEventListener("keydown", onKey, true);
+    back.addEventListener("mousedown", (e) => { if (e.target === back) done(undefined); });
+    (grid.querySelector(".on") || grid.firstChild).focus();
+  });
+}
+
+// Icone em edicao no formulario (vai junto ao salvar/conectar).
+let formIcon = null;
+function refreshIconPick() {
+  const b = $("iconPick");
+  b.replaceChildren();
+  const av = document.createElement("span");
+  av.className = `avatar ${groupTone($("group").value)}`.trim();
+  fillAvatar(av, $("name").value || $("host").value, formIcon);
+  b.appendChild(av);
+  b.title = formIcon ? "Trocar ícone" : "Escolher ícone";
+}
+$("iconPick").addEventListener("click", async () => {
+  const v = await pickIcon(formIcon, $("name").value || $("host").value, $("group").value);
+  if (v === undefined) return;
+  formIcon = v;
+  refreshIconPick();
+});
+for (const id of ["name", "group", "host"]) $(id).addEventListener("input", refreshIconPick);
+
 function currentHost() {
   return {
     name: $("name").value.trim() || `${$("user").value.trim()}@${$("host").value.trim()}`,
@@ -241,6 +414,7 @@ function currentHost() {
     key_path: $("key").value.trim() || null,
     group: $("group").value.trim() || null,
     jump: $("jump").value || null,
+    icon: formIcon,
   };
 }
 
@@ -257,6 +431,8 @@ function newConnection() {
   selected = null;
   form.reset();
   $("port").value = 22;
+  formIcon = null;
+  refreshIconPick();
   setFormOpen(true, "Nova conexão");
   msg("");
   renderList();
@@ -1631,8 +1807,9 @@ function el(tag, cls, text) {
   if (text !== undefined) e.textContent = text; // sempre textContent: nomes vem de arquivo importado
   return e;
 }
-function avatarFor(name, live) {
-  const av = el("span", "avatar", (name.trim()[0] || "?").toUpperCase());
+function avatarFor(name, live, group, icon) {
+  const av = el("span", `avatar ${groupTone(group)}`.trim());
+  fillAvatar(av, name, icon);
   if (live) { const d = el("span", "dot"); d.title = "Sessão aberta"; av.appendChild(d); }
   return av;
 }
@@ -1678,11 +1855,11 @@ function serverCard(h, live, last) {
   if (h.jump) meta.appendChild(el("span", "badge", `via ${h.jump}`));
   if (h.key_path) { const b = el("span", "badge", "chave"); b.title = h.key_path; meta.appendChild(b); }
   if (last) meta.appendChild(el("span", "when", ago(last)));
-  const go = el("button", "go primary", "Conectar");
+  const go = el("button", "go", "Conectar");
   go.type = "button";
   go.addEventListener("click", (e) => { e.stopPropagation(); connectHost(h); });
   meta.appendChild(go);
-  card.append(avatarFor(h.name, live), info, star, meta);
+  card.append(avatarFor(h.name, live, h.group, h.icon), info, star, meta);
   card.title = `${h.name} — clique para editar, duplo clique para conectar`;
   card.addEventListener("click", () => selectHost(h));
   card.addEventListener("dblclick", () => connectHost(h));
@@ -1782,7 +1959,8 @@ function renderRecent() {
     rm.type = "button";
     rm.title = "Remover dos recentes";
     rm.addEventListener("click", (e) => { e.stopPropagation(); removeRecent(r.name); });
-    li.append(avatarFor(r.name, live.has(r.name)), info, el("span", "when", ago(r.ts)), rm);
+    const saved = hosts.find((x) => x.name === r.name); // o icone vem do servidor salvo
+    li.append(avatarFor(r.name, live.has(r.name), saved ? saved.group : r.group, saved && saved.icon), info, el("span", "when", ago(r.ts)), rm);
     li.title = "Clique para conectar";
     li.addEventListener("click", () => {
       const saved = hosts.find((h) => h.name === r.name);
@@ -1950,6 +2128,52 @@ function buildMenubar() {
   document.addEventListener("click", closeAll);
   window.addEventListener("blur", closeAll);
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeAll(); });
+  buildWindowControls(bar, brand);
+}
+
+// Barra de titulo propria (desktop): a janela nao tem a barra do Windows
+// ("decorations": false), entao a barra de menu arrasta a janela e leva os botoes.
+function buildWindowControls(bar, brand) {
+  if (!isTauri) return;
+  document.body.classList.add("frameless");
+  const win = getCurrentWindow();
+  // So o proprio elemento marcado arrasta (os menus continuam clicaveis);
+  // duplo clique nele maximiza/restaura, como na barra do Windows.
+  const drag = document.createElement("div");
+  drag.className = "drag";
+  drag.setAttribute("data-tauri-drag-region", "");
+  brand.setAttribute("data-tauri-drag-region", "");
+  for (const c of brand.children) c.setAttribute("data-tauri-drag-region", "");
+  bar.setAttribute("data-tauri-drag-region", "");
+  const ctl = document.createElement("div");
+  ctl.className = "winctl";
+  const mk = (glyph, title, cls, run) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = glyph;
+    b.title = title;
+    b.setAttribute("aria-label", title);
+    if (cls) b.className = cls;
+    b.addEventListener("click", (e) => { e.stopPropagation(); run(); });
+    ctl.appendChild(b);
+    return b;
+  };
+  // Glifos da fonte de icones do Windows (Segoe Fluent Icons / MDL2 Assets).
+  mk("", "Minimizar", "", () => win.minimize());
+  const max = mk("", "Maximizar", "", () => win.toggleMaximize());
+  mk("", "Fechar", "close", () => win.close());
+  const sync = async () => {
+    try {
+      const m = await win.isMaximized();
+      max.textContent = m ? "" : "";
+      max.title = m ? "Restaurar" : "Maximizar";
+      max.setAttribute("aria-label", max.title);
+      document.body.classList.toggle("maximized", m);
+    } catch { /* sem permissao: mantem o icone */ }
+  };
+  win.onResized(sync).catch(() => {});
+  sync();
+  bar.append(drag, ctl);
 }
 buildMenubar();
 
