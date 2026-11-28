@@ -1,0 +1,548 @@
+// Evita abrir console extra no Windows em release.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::path::Path;
+use std::sync::Arc;
+
+use acessh_core::engine::{ConnectArgs, Emit, Engine, ImportSummary, Listing, TunnelInfo};
+use acessh_core::snippets::Snippet;
+use acessh_core::hosts::SavedHost;
+use acessh_core::store::{KnownHost, Migration, Recent};
+use acessh_core::sftp::TextFile;
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
+
+use acessh_core::logsink::LogSink;
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, State};
+
+type Eng<'a> = State<'a, Arc<Engine>>;
+
+#[tauri::command]
+fn app_info() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
+async fn ssh_connect(engine: Eng<'_>, args: ConnectArgs) -> Result<u32, String> {
+    engine.connect(args).await
+}
+
+#[tauri::command]
+fn host_key_answer(engine: Eng<'_>, prompt_id: u32, accept: bool) {
+    engine.answer_host_key(prompt_id, accept);
+}
+
+#[tauri::command]
+fn passphrase_answer(engine: Eng<'_>, prompt_id: u32, pass: Option<String>) {
+    engine.answer_passphrase(prompt_id, pass);
+}
+
+#[tauri::command]
+fn kbd_answer(engine: Eng<'_>, prompt_id: u32, answers: Option<Vec<String>>) {
+    engine.answer_kbd(prompt_id, answers);
+}
+
+#[tauri::command]
+async fn tunnel_start(
+    engine: Eng<'_>,
+    id: u32,
+    local_port: u16,
+    remote_host: String,
+    remote_port: u16,
+) -> Result<TunnelInfo, String> {
+    engine.tunnel_start(id, local_port, remote_host, remote_port).await
+}
+
+#[tauri::command]
+fn tunnel_list(engine: Eng<'_>, id: u32) -> Vec<TunnelInfo> {
+    engine.tunnel_list(id)
+}
+
+#[tauri::command]
+fn tunnel_stop(engine: Eng<'_>, id: u32, tunnel_id: u32) {
+    engine.tunnel_stop(id, tunnel_id);
+}
+
+#[tauri::command]
+fn list_snippets(engine: Eng<'_>) -> Result<Vec<Snippet>, String> {
+    engine.list_snippets()
+}
+
+#[tauri::command]
+fn save_snippet(engine: Eng<'_>, snippet: Snippet) -> Result<Vec<Snippet>, String> {
+    engine.save_snippet(snippet)
+}
+
+#[tauri::command]
+fn delete_snippet(engine: Eng<'_>, name: String) -> Result<Vec<Snippet>, String> {
+    engine.delete_snippet(&name)
+}
+
+#[tauri::command]
+async fn sftp_upload_dir(
+    engine: Eng<'_>,
+    id: u32,
+    local: String,
+    remote_dir: String,
+) -> Result<u64, String> {
+    engine.sftp_upload_dir(id, Path::new(&local), &remote_dir, None).await
+}
+
+#[tauri::command]
+async fn sftp_download_dir(
+    engine: Eng<'_>,
+    id: u32,
+    remote: String,
+    local_parent: String,
+    transfer_id: Option<u32>,
+) -> Result<u64, String> {
+    engine.sftp_download_dir(id, &remote, Path::new(&local_parent), transfer_id).await
+}
+
+// ---------- cofre de senhas (Credential Manager do Windows) ----------
+// A chave identifica o servidor; a senha nunca passa por arquivos do app.
+#[cfg(windows)]
+fn vault_entry(key: &str) -> Result<keyring::Entry, String> {
+    keyring::Entry::new("acessh", key).map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+#[tauri::command]
+fn vault_save(key: String, password: String) -> Result<(), String> {
+    vault_entry(&key)?.set_password(&password).map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+#[tauri::command]
+fn vault_get(key: String) -> Result<Option<String>, String> {
+    match vault_entry(&key)?.get_password() {
+        Ok(p) => Ok(Some(p)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[cfg(windows)]
+#[tauri::command]
+fn vault_delete(key: String) -> Result<(), String> {
+    match vault_entry(&key)?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+fn vault_save(_key: String, _password: String) -> Result<(), String> {
+    Err("o cofre de senhas só está disponível no Windows nesta versão".into())
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+fn vault_get(_key: String) -> Result<Option<String>, String> {
+    Ok(None)
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+fn vault_delete(_key: String) -> Result<(), String> {
+    Ok(())
+}
+
+#[tauri::command]
+async fn ssh_write(engine: Eng<'_>, id: u32, data: Vec<u8>) -> Result<(), String> {
+    engine.write(id, &data).await
+}
+
+#[tauri::command]
+async fn ssh_resize(engine: Eng<'_>, id: u32, cols: u32, rows: u32) -> Result<(), String> {
+    engine.resize(id, cols, rows).await
+}
+
+#[tauri::command]
+async fn ssh_close(engine: Eng<'_>, id: u32) -> Result<(), String> {
+    engine.close(id).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn sftp_list(engine: Eng<'_>, id: u32, path: Option<String>) -> Result<Listing, String> {
+    engine.sftp_list(id, path.as_deref()).await
+}
+
+#[tauri::command]
+async fn sftp_download(
+    engine: Eng<'_>,
+    id: u32,
+    remote: String,
+    local: String,
+    transfer_id: Option<u32>,
+) -> Result<u64, String> {
+    engine.sftp_download(id, &remote, Path::new(&local), transfer_id).await
+}
+
+#[tauri::command]
+async fn sftp_upload(
+    engine: Eng<'_>,
+    id: u32,
+    local: String,
+    remote_dir: String,
+    transfer_id: Option<u32>,
+) -> Result<u64, String> {
+    let p = Path::new(&local);
+    if p.is_dir() {
+        engine.sftp_upload_dir(id, p, &remote_dir, transfer_id).await
+    } else {
+        engine.sftp_upload(id, p, &remote_dir, transfer_id).await
+    }
+}
+
+#[tauri::command]
+fn transfer_cancel(engine: Eng<'_>, transfer_id: u32) {
+    engine.transfer_cancel(transfer_id);
+}
+
+/// Grava um arquivo de texto escolhido pelo usuario no dialogo "Salvar" (exportacao).
+#[tauri::command]
+fn save_text_file(path: String, content: String) -> Result<(), String> {
+    std::fs::write(path, content).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn sftp_read_text(engine: Eng<'_>, id: u32, path: String) -> Result<TextFile, String> {
+    engine.sftp_read_text(id, &path).await
+}
+
+#[tauri::command]
+async fn sftp_write_text(
+    engine: Eng<'_>,
+    id: u32,
+    path: String,
+    content: String,
+    expected_modified: Option<u64>,
+) -> Result<Option<u64>, String> {
+    engine.sftp_write_text(id, &path, &content, expected_modified).await
+}
+
+#[tauri::command]
+async fn sftp_mkdir(engine: Eng<'_>, id: u32, dir: String, name: String) -> Result<(), String> {
+    engine.sftp_mkdir(id, &dir, &name).await
+}
+
+#[tauri::command]
+async fn sftp_remove(engine: Eng<'_>, id: u32, path: String, is_dir: bool) -> Result<(), String> {
+    engine.sftp_remove(id, &path, is_dir).await
+}
+
+#[tauri::command]
+async fn sftp_rename(
+    engine: Eng<'_>,
+    id: u32,
+    dir: String,
+    from: String,
+    to: String,
+) -> Result<(), String> {
+    engine.sftp_rename(id, &dir, &from, &to).await
+}
+
+#[tauri::command]
+fn list_hosts(engine: Eng<'_>) -> Result<Vec<SavedHost>, String> {
+    engine.list_hosts()
+}
+
+// ---------- impressoes digitais, favoritos, recentes e preferencias (banco SQLite) ----------
+#[tauri::command]
+fn known_hosts_list(engine: Eng<'_>) -> Result<Vec<KnownHost>, String> {
+    engine.known_hosts()
+}
+
+#[tauri::command]
+fn known_host_forget(engine: Eng<'_>, host_id: String) -> Result<Vec<KnownHost>, String> {
+    engine.forget_known_host(&host_id)
+}
+
+#[tauri::command]
+fn favorites_list(engine: Eng<'_>) -> Result<Vec<String>, String> {
+    engine.favorites()
+}
+
+#[tauri::command]
+fn favorite_set(engine: Eng<'_>, name: String, on: bool) -> Result<Vec<String>, String> {
+    engine.set_favorite(&name, on)
+}
+
+#[tauri::command]
+fn recents_list(engine: Eng<'_>) -> Result<Vec<Recent>, String> {
+    engine.recents()
+}
+
+#[tauri::command]
+fn recent_add(engine: Eng<'_>, host: SavedHost, ts: Option<i64>) -> Result<Vec<Recent>, String> {
+    engine.add_recent(&host, ts)
+}
+
+#[tauri::command]
+fn recent_remove(engine: Eng<'_>, name: String) -> Result<Vec<Recent>, String> {
+    engine.remove_recent(&name)
+}
+
+#[tauri::command]
+fn recents_clear(engine: Eng<'_>) -> Result<(), String> {
+    engine.clear_recents()
+}
+
+#[tauri::command]
+fn migration_report(engine: Eng<'_>) -> Option<Migration> {
+    engine.take_migration()
+}
+
+#[tauri::command]
+fn prefs_get(engine: Eng<'_>) -> Result<std::collections::BTreeMap<String, String>, String> {
+    engine.prefs()
+}
+
+#[tauri::command]
+fn pref_set(engine: Eng<'_>, key: String, value: Option<String>) -> Result<(), String> {
+    engine.set_pref(&key, value.as_deref())
+}
+
+#[tauri::command]
+fn save_host(engine: Eng<'_>, host: SavedHost) -> Result<Vec<SavedHost>, String> {
+    engine.save_host(host)
+}
+
+#[tauri::command]
+fn delete_host(engine: Eng<'_>, name: String) -> Result<Vec<SavedHost>, String> {
+    engine.delete_host(&name)
+}
+
+#[tauri::command]
+fn import_mobaxterm(engine: Eng<'_>, text: String) -> Result<ImportSummary, String> {
+    engine.import_mobaxterm(&text)
+}
+
+// ---------- terminal local (PowerShell, CMD, WSL...) ----------
+// Ids locais comecam em 1.000.000 para nao colidir com os das sessoes SSH.
+const LOCAL_BASE: u32 = 1_000_000;
+
+struct LocalTerm {
+    master: Box<dyn MasterPty + Send>,
+    writer: Box<dyn Write + Send>,
+    child: Box<dyn Child + Send + Sync>,
+    log: std::sync::Arc<Mutex<Option<LogSink>>>,
+}
+
+#[derive(Default)]
+struct Locals {
+    next: AtomicU32,
+    map: Mutex<HashMap<u32, LocalTerm>>,
+}
+
+#[derive(Clone, Serialize)]
+struct LocalOut {
+    id: u32,
+    data: String, // base64, como nas sessoes SSH
+}
+
+#[derive(Clone, Serialize)]
+struct LocalClosed {
+    id: u32,
+    lost: bool,
+}
+
+/// So shells conhecidos: a interface nunca escolhe um programa arbitrario.
+fn shell_command(kind: &str) -> Result<CommandBuilder, String> {
+    #[cfg(windows)]
+    {
+        let exe = match kind {
+            "powershell" => "powershell.exe",
+            "pwsh" => "pwsh.exe",
+            "cmd" => "cmd.exe",
+            "wsl" => "wsl.exe",
+            _ => return Err(format!("shell desconhecido: {kind}")),
+        };
+        Ok(CommandBuilder::new(exe))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = kind;
+        let sh = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+        Ok(CommandBuilder::new(sh))
+    }
+}
+
+#[tauri::command]
+fn local_open(
+    app: AppHandle,
+    locals: State<'_, Locals>,
+    shell: String,
+    cols: u16,
+    rows: u16,
+) -> Result<u32, String> {
+    let mut cmd = shell_command(&shell)?;
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        cmd.cwd(home);
+    }
+    let pair = native_pty_system()
+        .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
+        .map_err(|e| e.to_string())?;
+    let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
+    let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+    let id = LOCAL_BASE + locals.next.fetch_add(1, Ordering::Relaxed) + 1;
+    let log: std::sync::Arc<Mutex<Option<LogSink>>> = Default::default();
+    locals.map.lock().unwrap().insert(id, LocalTerm { master: pair.master, writer, child, log: log.clone() });
+
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if let Some(l) = log.lock().unwrap().as_mut() {
+                        l.feed(&buf[..n]);
+                    }
+                    let _ = app.emit("ssh-output", LocalOut { id, data: acessh_core::engine::b64(&buf[..n]) });
+                }
+            }
+        }
+        let _ = app.emit("ssh-closed", LocalClosed { id, lost: false });
+    });
+    Ok(id)
+}
+
+#[tauri::command]
+fn local_write(locals: State<'_, Locals>, id: u32, data: Vec<u8>) -> Result<(), String> {
+    let mut map = locals.map.lock().unwrap();
+    let t = map.get_mut(&id).ok_or("terminal inexistente")?;
+    t.writer.write_all(&data).and_then(|_| t.writer.flush()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn local_resize(locals: State<'_, Locals>, id: u32, cols: u16, rows: u16) -> Result<(), String> {
+    let map = locals.map.lock().unwrap();
+    let t = map.get(&id).ok_or("terminal inexistente")?;
+    t.master
+        .resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn local_close(locals: State<'_, Locals>, id: u32) {
+    if let Some(mut t) = locals.map.lock().unwrap().remove(&id) {
+        let _ = t.child.kill();
+    }
+}
+
+/// Registro de sessao em arquivo (SSH ou local).
+#[tauri::command]
+fn log_start(
+    engine: Eng<'_>,
+    locals: State<'_, Locals>,
+    id: u32,
+    path: String,
+    title: String,
+) -> Result<(), String> {
+    if id >= LOCAL_BASE {
+        let map = locals.map.lock().unwrap();
+        let t = map.get(&id).ok_or("terminal inexistente")?;
+        let sink = LogSink::open(std::path::Path::new(&path), &format!("sessão {title}"))
+            .map_err(|e| e.to_string())?;
+        *t.log.lock().unwrap() = Some(sink);
+        Ok(())
+    } else {
+        engine.log_start(id, std::path::Path::new(&path), &title)
+    }
+}
+
+#[tauri::command]
+fn log_stop(engine: Eng<'_>, locals: State<'_, Locals>, id: u32) {
+    if id >= LOCAL_BASE {
+        if let Some(t) = locals.map.lock().unwrap().get(&id) {
+            *t.log.lock().unwrap() = None;
+        }
+    } else {
+        engine.log_stop(id);
+    }
+}
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(Locals::default())
+        .setup(|app| {
+            let dir = app.path().app_data_dir()?;
+            let handle = app.handle().clone();
+            // O motor emite `{event, payload}`; repassamos como evento do Tauri.
+            let emit: Emit = Arc::new(move |ev| {
+                if let Ok(v) = serde_json::to_value(&ev) {
+                    if let (Some(name), Some(payload)) =
+                        (v.get("event").and_then(|x| x.as_str()), v.get("payload"))
+                    {
+                        let _ = handle.emit(name, payload.clone());
+                    }
+                }
+            });
+            app.manage(Engine::new(dir, emit)?);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            app_info,
+            list_hosts,
+            save_host,
+            delete_host,
+            import_mobaxterm,
+            known_hosts_list,
+            known_host_forget,
+            favorites_list,
+            favorite_set,
+            recents_list,
+            recent_add,
+            recent_remove,
+            recents_clear,
+            prefs_get,
+            pref_set,
+            migration_report,
+            ssh_connect,
+            host_key_answer,
+            passphrase_answer,
+            kbd_answer,
+            tunnel_start,
+            tunnel_list,
+            tunnel_stop,
+            list_snippets,
+            save_snippet,
+            delete_snippet,
+            transfer_cancel,
+            sftp_upload_dir,
+            sftp_download_dir,
+            save_text_file,
+            local_open,
+            local_write,
+            local_resize,
+            local_close,
+            log_start,
+            log_stop,
+            vault_save,
+            vault_get,
+            vault_delete,
+            ssh_write,
+            ssh_resize,
+            ssh_close,
+            sftp_list,
+            sftp_download,
+            sftp_upload,
+            sftp_read_text,
+            sftp_write_text,
+            sftp_mkdir,
+            sftp_remove,
+            sftp_rename
+        ])
+        .run(tauri::generate_context!())
+        .expect("erro ao iniciar o AceSSH");
+}

@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" role="img" aria-label="Identidade visual do AceSSH">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#16233f"/><stop offset="1" stop-color="#0b1220"/></linearGradient>
+    <linearGradient id="teal" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5eead4"/><stop offset="1" stop-color="#14b8a6"/></linearGradient>
+    <g id="icon">
+      <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+      <rect x="6" y="6" width="500" height="500" rx="106" fill="none" stroke="#2dd4bf" stroke-opacity="0.28" stroke-width="4"/>
+      <path d="M150 164 L282 256 L150 348" fill="none" stroke="url(#teal)" stroke-width="46" stroke-linecap="round" stroke-linejoin="round"/>
+      <rect x="306" y="320" width="104" height="38" rx="12" fill="#e2e8f0"/>
+    </g>
+  </defs>
+  <rect width="1600" height="1000" fill="#0f172a"/>
+
+  <text x="80" y="86" font-family="Segoe UI, Arial, sans-serif" font-size="22" letter-spacing="4" fill="#94a3b8">IDENTIDADE VISUAL</text>
+  <text x="80" y="140" font-family="Segoe UI, Arial, sans-serif" font-size="48" font-weight="700" fill="#e2e8f0">AceSSH</text>
+
+  <!-- Simbolo grande -->
+  <g transform="translate(80 190) scale(1.2)"><use href="#icon"/></g>
+  <text x="80" y="850" font-family="Segoe UI, Arial, sans-serif" font-size="22" fill="#94a3b8">Símbolo: o prompt &gt; e o cursor _ —</text>
+  <text x="80" y="882" font-family="Segoe UI, Arial, sans-serif" font-size="22" fill="#94a3b8">o instante em que você acessa o servidor.</text>
+
+  <!-- Aplicacoes -->
+  <rect x="780" y="190" width="740" height="230" rx="20" fill="#0b1220" stroke="#1e293b"/>
+  <g transform="translate(800 200) scale(0.78)">
+    <g transform="translate(20 20) scale(0.4375)"><use href="#icon"/></g>
+    <text x="270" y="142" font-family="Segoe UI, Arial, sans-serif" font-size="108" font-weight="700" fill="#2dd4bf" letter-spacing="-2">AceSSH</text>
+    <text x="274" y="190" font-family="Segoe UI, Arial, sans-serif" font-size="30" fill="#94a3b8">Acesso a servidores por terminal e SFTP</text>
+  </g>
+
+  <rect x="780" y="450" width="740" height="230" rx="20" fill="#f8fafc"/>
+  <g transform="translate(800 460) scale(0.78)">
+    <g transform="translate(20 20) scale(0.4375)"><use href="#icon"/></g>
+    <text x="270" y="142" font-family="Segoe UI, Arial, sans-serif" font-size="108" font-weight="700" fill="#0f172a" letter-spacing="-2">AceSSH</text>
+    <text x="274" y="190" font-family="Segoe UI, Arial, sans-serif" font-size="30" fill="#475569">Acesso a servidores por terminal e SFTP</text>
+  </g>
+
+  <!-- Tamanhos pequenos -->
+  <g transform="translate(780 692) scale(0.25)"><use href="#icon"/></g>
+  <g transform="translate(930 708) scale(0.125)"><use href="#icon"/></g>
+  <g transform="translate(1010 716) scale(0.0625)"><use href="#icon"/></g>
+  <text x="1060" y="742" font-family="Segoe UI, Arial, sans-serif" font-size="18" fill="#94a3b8">128 · 64 · 32 px</text>
+
+  <!-- Paleta -->
+  <g font-family="Segoe UI, Arial, sans-serif">
+    <rect x="780" y="830" width="110" height="80" rx="12" fill="#2dd4bf"/>
+    <text x="780" y="940" font-size="16" font-weight="600" fill="#e2e8f0">Teal AceSSH</text><text x="780" y="962" font-size="15" fill="#94a3b8">#2DD4BF</text>
+    <rect x="910" y="830" width="110" height="80" rx="12" fill="#14b8a6"/>
+    <text x="910" y="940" font-size="16" font-weight="600" fill="#e2e8f0">Teal escuro</text><text x="910" y="962" font-size="15" fill="#94a3b8">#14B8A6</text>
+    <rect x="1040" y="830" width="110" height="80" rx="12" fill="#0f172a" stroke="#334155"/>
+    <text x="1040" y="940" font-size="16" font-weight="600" fill="#e2e8f0">Azul noite</text><text x="1040" y="962" font-size="15" fill="#94a3b8">#0F172A</text>
+    <rect x="1170" y="830" width="110" height="80" rx="12" fill="#0b1220" stroke="#334155"/>
+    <text x="1170" y="940" font-size="16" font-weight="600" fill="#e2e8f0">Azul profundo</text><text x="1170" y="962" font-size="15" fill="#94a3b8">#0B1220</text>
+    <rect x="1300" y="830" width="110" height="80" rx="12" fill="#e2e8f0"/>
+    <text x="1300" y="940" font-size="16" font-weight="600" fill="#e2e8f0">Névoa</text><text x="1300" y="962" font-size="15" fill="#94a3b8">#E2E8F0</text>
+    <rect x="1430" y="830" width="90" height="80" rx="12" fill="#94a3b8"/>
+    <text x="1430" y="940" font-size="16" font-weight="600" fill="#e2e8f0">Cinza</text><text x="1430" y="962" font-size="15" fill="#94a3b8">#94A3B8</text>
+  </g>
+  <text x="1060" y="702" font-family="Segoe UI, Arial, sans-serif" font-size="18" fill="#94a3b8">Tipografia: Segoe UI (títulos) · Consolas (código)</text>
+</svg>

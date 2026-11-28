@@ -1,0 +1,14 @@
+target/
+node_modules/
+ui/dist/
+src-tauri/gen/
+
+# Dados do servidor web (contas, hashes, servidores salvos)
+data/
+
+# Segredos e registros locais
+*.pem
+*.key
+*.ppk
+*.log
+.env
