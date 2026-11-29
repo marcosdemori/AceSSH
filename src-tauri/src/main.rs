@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use acessh_core::engine::{ConnectArgs, Emit, Engine, ImportSummary, Listing, TunnelInfo};
+use acessh_core::engine::{ConnectArgs, Emit, Engine, ImportSummary, Listing, PingResult, PingTarget, ServerMetrics, TunnelInfo};
 use acessh_core::snippets::Snippet;
 use acessh_core::hosts::SavedHost;
 use acessh_core::store::{KnownHost, Migration, Recent};
@@ -29,6 +29,16 @@ fn app_info() -> String {
 #[tauri::command]
 async fn ssh_connect(engine: Eng<'_>, args: ConnectArgs) -> Result<u32, String> {
     engine.connect(args).await
+}
+
+#[tauri::command]
+async fn host_ping(engine: Eng<'_>, targets: Vec<PingTarget>) -> Result<Vec<PingResult>, String> {
+    Ok(engine.host_ping(targets).await)
+}
+
+#[tauri::command]
+async fn ssh_metrics(engine: Eng<'_>, id: u32) -> Result<ServerMetrics, String> {
+    engine.ssh_metrics(id).await
 }
 
 #[tauri::command]
@@ -509,6 +519,8 @@ fn main() {
             pref_set,
             migration_report,
             ssh_connect,
+            host_ping,
+            ssh_metrics,
             host_key_answer,
             passphrase_answer,
             kbd_answer,

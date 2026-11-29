@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use acessh_core::engine::{ConnectArgs, Emit, Engine};
+use acessh_core::engine::{ConnectArgs, Emit, Engine, PingTarget};
 use acessh_core::hosts::SavedHost;
 use acessh_core::snippets::Snippet;
 use argon2::password_hash::phc::PasswordHash;
@@ -234,6 +234,7 @@ struct Args {
     on: bool,
     ts: Option<i64>,
     args: Option<ConnectArgs>,
+    targets: Option<Vec<PingTarget>>,
 }
 
 fn val<T: serde::Serialize>(v: T) -> Result<Value, String> {
@@ -250,6 +251,8 @@ async fn dispatch(app: &App, key: &str, ctx: &Ctx, cmd: &str, raw: Value) -> Res
         "delete_host" => val(e.delete_host(&a.name)?),
         "import_mobaxterm" => val(e.import_mobaxterm(&a.text)?),
         "ssh_connect" => val(e.connect(a.args.ok_or("args ausente")?).await?),
+        "host_ping" => val(e.host_ping(a.targets.unwrap_or_default()).await),
+        "ssh_metrics" => val(e.ssh_metrics(a.id).await?),
         "host_key_answer" => {
             e.answer_host_key(a.prompt_id, a.accept);
             Ok(Value::Null)

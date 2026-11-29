@@ -28,6 +28,7 @@ pub enum Error {
     /// Mensagem pronta para o usuario (tuneis, etc.).
     Msg(String),
     Sftp(String),
+    Ftp(String),
 }
 
 impl std::fmt::Display for Error {
@@ -39,6 +40,7 @@ impl std::fmt::Display for Error {
             Error::HostKeyRejected => write!(f, "chave do servidor rejeitada"),
             Error::HostKey(e) | Error::Msg(e) => write!(f, "{e}"),
             Error::Sftp(e) => write!(f, "erro SFTP: {e}"),
+            Error::Ftp(e) => write!(f, "erro FTP: {e}"),
         }
     }
 }
@@ -518,6 +520,32 @@ impl SshSession {
             .await
             .map_err(|e| Error::Sftp(e.to_string()))?;
         Ok(crate::sftp::Sftp::new(session))
+    }
+
+    /// Executa um comando curto em um canal separado e devolve stdout.
+    pub async fn exec_command(&self, cmd: &str, timeout: Duration) -> Result<String> {
+        let mut channel = self.handle.channel_open_session().await?;
+        channel.exec(true, cmd).await?;
+        let mut out = Vec::with_capacity(4096);
+        let res = tokio::time::timeout(timeout, async {
+            while let Some(msg) = channel.wait().await {
+                match msg {
+                    ChannelMsg::Data { data } => {
+                        if out.len() + data.len() <= 256 * 1024 {
+                            out.extend_from_slice(&data);
+                        }
+                    }
+                    ChannelMsg::Close | ChannelMsg::Eof => break,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        let _ = channel.close().await;
+        if res.is_err() && out.is_empty() {
+            return Err(Error::Msg("tempo esgotado ao coletar métricas".into()));
+        }
+        Ok(String::from_utf8_lossy(&out).into_owned())
     }
 
     pub async fn disconnect(&self) -> Result<()> {

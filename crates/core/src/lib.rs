@@ -2,6 +2,8 @@
 //! Aqui ficarao as sessoes SSH, SFTP e o cofre de credenciais, sem nenhuma UI.
 
 pub mod engine;
+pub mod files;
+pub mod ftp;
 pub mod hosts;
 pub mod logsink;
 pub mod sftp;

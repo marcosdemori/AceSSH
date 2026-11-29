@@ -63,7 +63,7 @@ fn friendly(op: &str, path: &str, e: impl std::fmt::Display) -> Error {
     Error::Sftp(format!("não foi possível {op} '{path}': {why}"))
 }
 
-async fn copy_progress<R, W>(
+pub(crate) async fn copy_progress<R, W>(
     r: &mut R,
     w: &mut W,
     total: u64,

@@ -1,15 +1,18 @@
 <p align="center">
-  <img src="assets/brand/acessh-horizontal-light.png" alt="AceSSH" width="520" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/acessh-horizontal-dark.png" />
+    <img src="assets/brand/acessh-horizontal-light.png" alt="AceSSH" width="520" />
+  </picture>
 </p>
 
 <p align="center">
-  Cliente SSH e SFTP para desktop e navegador, escrito em Rust.<br/>
+  Cliente SSH, SFTP e FTP/FTPS para desktop e navegador, escrito em Rust.<br/>
   Terminal, gerenciador de servidores e editor de arquivos remotos em um só aplicativo.
 </p>
 
 ---
 
-> **Status: versão 0.2.0 (inicial).** O código compila e as partes principais foram exercitadas,
+> **Status: versão 0.3.0 (inicial).** O código compila e as partes principais foram exercitadas,
 > mas o projeto é novo e **não passou por testes amplos em servidores variados**. Veja
 > [Limitações conhecidas](#limitações-conhecidas) antes de usar em produção.
 
@@ -52,6 +55,7 @@
 
 **Servidores**
 - Lista com **grupos**, busca e conexão com duplo clique.
+- Tela inicial com busca por nome, host, usuário ou grupo e filtros (Favoritos, Online, SSH, FTP/FTPS).
 - Importa de **exportações do MobaXterm**, de **`~/.ssh/config`** e de um backup JSON do próprio AceSSH.
 - **Snippets**: comandos salvos que você dispara com um clique.
 
@@ -60,6 +64,24 @@
 - Envio e download de arquivos e **pastas inteiras**, com **fila**, progresso e **cancelamento**.
 - Arrastar e soltar arquivos ou pastas para a aba.
 - **Editor de texto remoto** (até 2 MB, UTF-8): salva de volta ao servidor e recusa sobrescrever se o arquivo mudou por fora.
+
+**FTP e FTPS**
+- Escolha o **protocolo** no cadastro do servidor: SSH, **FTPS** (FTP com TLS explícito, `AUTH TLS`) ou **FTP**.
+- A aba FTP abre direto no painel de arquivos, com as mesmas funções do SFTP (fila, pastas inteiras, editor).
+- Certificado FTPS fora das autoridades reconhecidas (autoassinado, CA interna): o AceSSH mostra a impressão
+  digital e pergunta, como na chave SSH; se mudar depois, a conexão é recusada.
+- FTP sem criptografia mostra um aviso: senha e arquivos trafegam abertos na rede.
+- Modo passivo; FTPS implícito (porta 990) ainda não é suportado.
+
+**Monitoramento**
+- Botão **Monitoramento** na aba SSH: CPU, memória, swap, tráfego de rede (entrada e saída), uso de disco
+  (`/` e `/var`), carga média, tempo ligado, sistema operacional e os 5 processos que mais usam CPU.
+- Gráficos com o histórico recente, atualizados a cada 2,5 s; o botão **Pausar** suspende a coleta.
+- **Sem agente**: os dados são lidos por comandos curtos num canal SSH separado, sem interferir no terminal.
+  Requer servidor Linux (lê `/proc`).
+- **Ping dos servidores**: cartões e lista lateral mostram a latência em ms ou "offline". O teste abre uma
+  conexão TCP na porta cadastrada (não usa ICMP), com tempo limite de 1,5 s; **↻ Ping** testa de novo.
+  No modo web, o teste parte da máquina onde roda o servidor web.
 
 **Rede**
 - **Túneis de porta** locais (`127.0.0.1:porta → destino`) pelo servidor SSH, no desktop.
@@ -91,8 +113,10 @@ Veja [Desenvolvimento](#desenvolvimento).
 3. **Primeira conexão:** o AceSSH mostra a **impressão digital** do servidor. Confirme com quem administra
    o servidor antes de aceitar. Se ela mudar depois, a conexão é recusada.
 4. **Arquivos:** com a sessão aberta, use **Arquivos (SFTP)** na barra de abas. Clique no nome de um arquivo
-   para abrir no editor.
-5. **Grupos e snippets:** preencha o campo *Grupo* ao salvar; use a aba **Snippets** da barra lateral para
+   para abrir no editor. Servidores FTP/FTPS abrem direto no painel de arquivos.
+5. **Monitoramento:** numa sessão SSH, clique em **Monitoramento** na barra de abas para ver CPU, memória,
+   rede, discos e processos do servidor. A latência de cada servidor aparece na tela inicial e na barra lateral.
+6. **Grupos e snippets:** preencha o campo *Grupo* ao salvar; use a aba **Snippets** da barra lateral para
    comandos repetidos.
 
 ### Servidor na nuvem (ex.: Oracle Cloud, AWS, etc.)
@@ -229,7 +253,7 @@ O que **não** vai junto e precisa ser refeito na outra máquina:
 ```
 acessh/
 ├─ crates/
-│  ├─ core/      acessh-core: SSH (russh), SFTP, servidores, snippets, motor compartilhado
+│  ├─ core/      acessh-core: SSH (russh), SFTP, FTP/FTPS, servidores, snippets, motor compartilhado
 │  └─ server/    acessh-server: HTTP + WebSocket, contas, HTTPS
 ├─ src-tauri/    acessh-desktop: aplicativo Tauri v2 (cofre, terminal local, diálogos nativos)
 ├─ ui/           interface (Vite + xterm.js), a mesma no desktop e na web
@@ -239,7 +263,7 @@ acessh/
 O motor (`acessh_core::engine`) é usado tanto pelo desktop quanto pelo servidor web: a interface fala com ele
 por comandos e eventos, trocando apenas o transporte (Tauri no desktop, WebSocket no navegador).
 
-Principais bibliotecas: [russh](https://github.com/Eugeny/russh) e russh-sftp (SSH/SFTP),
+Principais bibliotecas: [russh](https://github.com/Eugeny/russh) e russh-sftp (SSH/SFTP), [suppaftp](https://github.com/veeso/suppaftp) (FTP/FTPS),
 [Tauri](https://tauri.app) v2, [xterm.js](https://xtermjs.org), [axum](https://github.com/tokio-rs/axum),
 Argon2 e [portable-pty](https://github.com/wez/wezterm/tree/main/pty) (terminal local).
 
@@ -281,6 +305,8 @@ A criptografia do SSH usa o backend `ring` (e não `aws-lc-rs`) para evitar depe
 - **Túneis**: apenas encaminhamento local (não há SOCKS dinâmico nem encaminhamento remoto).
 - **Editor remoto**: texto UTF-8 de até 2 MB, sem colorização de sintaxe; grava o arquivo no lugar, sem backup.
 - **Divisão de tela**: apenas duas sessões lado a lado.
+- **Monitoramento**: só em servidores Linux; em outros sistemas os valores podem aparecer vazios ou zerados.
+  O ping indica se a porta responde, não se o login vai funcionar.
 - **Plataformas**: o desktop foi construído e usado no Windows; macOS e Linux não foram testados
   (o cofre de senhas hoje só existe no Windows).
 - **Formato do MobaXterm**: a importação foi inferida de exemplos reais, sem documentação oficial.

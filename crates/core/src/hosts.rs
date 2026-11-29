@@ -20,6 +20,15 @@ pub struct SavedHost {
     /// `data:image/png;base64,...` ja reduzida pela interface. `None` = letra do nome.
     #[serde(default)]
     pub icon: Option<String>,
+    /// Protocolo: `None` = SSH; `Some("ftp")` ou `Some("ftps")` = so arquivos.
+    #[serde(default)]
+    pub protocol: Option<String>,
+}
+
+/// So "ftp" e "ftps" sao gravados; qualquer outra coisa (inclusive "ssh") vira `None`.
+pub fn sanitize_protocol(p: Option<String>) -> Option<String> {
+    let p = p?.trim().to_ascii_lowercase();
+    matches!(p.as_str(), "ftp" | "ftps").then_some(p)
 }
 
 /// Tamanho maximo do icone em imagem (texto base64). A interface reduz para 64x64 PNG,
@@ -120,6 +129,7 @@ pub fn parse_mobaxterm(text: &str) -> ImportResult {
             group: group.clone(),
             jump: None,
             icon: None,
+            protocol: None,
         });
     }
     out
@@ -168,6 +178,7 @@ pub fn parse_ssh_config(text: &str) -> ImportResult {
                 group: None,
                 jump: b.jump.clone(),
                 icon: None,
+                protocol: None,
             });
         }
     }
@@ -243,6 +254,7 @@ mod tests {
                 group: None,
                 jump: None,
                 icon: None,
+                protocol: None,
             }]
         );
     }
