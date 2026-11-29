@@ -43,7 +43,8 @@
 - Busca no terminal, temas (Escuro, Claro, Dracula, Solarized, Gruvbox) e zoom da fonte.
 - **Modo broadcast**: envia a digitação para todas as sessões ativas (com confirmação).
 - **Registro de sessão** em arquivo de texto (sem sequências de cor), no desktop.
-- **Reconexão automática** com keepalive quando a rede cai.
+- **Reconexão automática** com keepalive quando a rede cai, **desconexão por inatividade** configurável (`Exibir → Inatividade`) e botão **Reconectar** (ou `Enter`) na aba encerrada.
+- Botão **Início** na barra de abas para voltar à tela inicial sem fechar as sessões abertas.
 
 **Autenticação**
 - Chave privada (OpenSSH e `.ppk`), **chave protegida por senha**, senha e **ssh-agent**
@@ -54,16 +55,18 @@
 - Confirmação da **impressão digital** do servidor na primeira conexão e bloqueio se ela mudar.
 
 **Servidores**
-- Lista com **grupos**, busca e conexão com duplo clique.
-- Tela inicial com busca por nome, host, usuário ou grupo e filtros (Favoritos, Online, SSH, FTP/FTPS).
+- Lista com **grupos**, busca, latência (ping) e conexão com duplo clique.
+- Tela inicial com busca por nome, host, usuário ou grupo, filtros (**Todos**, **Favoritos**, **Online**, **SSH**, **FTP/FTPS**), atalho direto **SFTP** nos cards SSH e **Atividade recente** (conexões e transferências).
 - Importa de **exportações do MobaXterm**, de **`~/.ssh/config`** e de um backup JSON do próprio AceSSH.
 - **Snippets**: comandos salvos que você dispara com um clique.
 
 **Arquivos (SFTP)**
 - Painel integrado à sessão: listar, navegar, criar pasta, renomear, excluir (pastas com todo o conteúdo, com confirmação).
-- Envio e download de arquivos e **pastas inteiras**, com **fila**, progresso e **cancelamento**.
+- Envio e download de arquivos e **pastas inteiras**, com **fila**, progresso, **Substituir todos** em envios múltiplos e **cancelamento**.
+- Janela **Transferências** com abas (*Todos*, *Em andamento*, *Sucesso*, *Erro*), erro completo, **Pausar/Retomar fila**, **Cancelar pendentes**, **Tentar de novo** e **toasts** flutuantes com saída automática.
 - Arrastar e soltar arquivos ou pastas para a aba.
 - **Editor de texto remoto** (até 2 MB, UTF-8): salva de volta ao servidor e recusa sobrescrever se o arquivo mudou por fora.
+- **Comparador de arquivos (Diff Local ↔ Remoto)** linha a linha (no painel de arquivos e no editor) e **Comparar pasta** atual com pasta local (no desktop) para enviar apenas itens novos ou diferentes.
 
 **FTP e FTPS**
 - Escolha o **protocolo** no cadastro do servidor: SSH, **FTPS** (FTP com TLS explícito, `AUTH TLS`) ou **FTP**.
@@ -74,8 +77,7 @@
 - Modo passivo; FTPS implícito (porta 990) ainda não é suportado.
 
 **Monitoramento**
-- Botão **Monitoramento** na aba SSH: CPU, memória, swap, tráfego de rede (entrada e saída), uso de disco
-  (`/` e `/var`), carga média, tempo ligado, sistema operacional e os 5 processos que mais usam CPU.
+- Painel **Monitoramento** na aba SSH e cartões **Sessão Ativa** na tela inicial (para todas as sessões SSH conectadas, com atalhos para **Terminal** e **SFTP**): CPU, memória, swap, tráfego de rede (entrada e saída), uso de disco (`/` e `/var`), carga média, tempo ligado, sistema operacional e os processos que mais usam CPU.
 - Gráficos com o histórico recente, atualizados a cada 2,5 s; o botão **Pausar** suspende a coleta.
 - **Sem agente**: os dados são lidos por comandos curtos num canal SSH separado, sem interferir no terminal.
   Requer servidor Linux (lê `/proc`).

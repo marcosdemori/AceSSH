@@ -41,11 +41,14 @@
       .menu > button { padding: 3px 10px; border: 0; background: transparent; border-radius: 5px; font-size: 13px; color: var(--text); }
       .menu > button:hover, .menu.open > button { background: var(--bg-3); }
       .menu-panel { display: none; position: absolute; top: 100%; left: 0; min-width: 250px; margin-top: 2px; padding: 4px; background: #111a2e; border: 1px solid var(--line-2); border-radius: var(--radius); box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5); z-index: 90; }
-      .menu.open .menu-panel { display: block; }
+      .menu.open > .menu-panel { display: block; }
       .menu-item { display: flex; justify-content: space-between; gap: 24px; width: 100%; padding: 6px 10px; border: 0; background: transparent; border-radius: 5px; font-size: 13px; text-align: left; color: var(--text); }
       .menu-item:hover { background: var(--bg-3); }
       .menu-item .hint { color: var(--muted); font-size: 12px; }
       .menu-sep { height: 1px; margin: 4px 6px; background: var(--line-2); }
+      .menu-sub { position: relative; }
+      .menu-sub > .menu-panel { top: -4px; left: 100%; margin-top: 0; margin-left: 2px; min-width: 210px; }
+      .menu-sub:hover > .menu-panel, .menu-sub.open > .menu-panel { display: block; }
       /* barra de titulo propria (desktop, janela sem a barra do Windows) */
       body.frameless #menubar { height: 34px; padding-right: 0; }
       #menubar .drag { flex: 1; align-self: stretch; }
@@ -118,9 +121,11 @@
       .tab button { padding: 0 5px; border: 0; background: transparent; color: inherit; font-size: 15px; line-height: 1; }
       .tab button:hover { color: var(--danger); }
       #newtab { padding: 0 14px; border: 0; border-radius: 0; background: transparent; font-size: 18px; color: var(--accent); }
+      #homebtn { padding: 0 12px; border: 0; border-right: 1px solid var(--line); border-radius: 0; background: transparent; font-size: 13px; color: var(--muted); }
+      #homebtn:hover, #homebtn.active { color: var(--accent); background: var(--bg); }
       #stage { flex: 1; min-height: 0; position: relative; overflow-y: auto; overflow-x: hidden; }
-      .term { position: absolute; inset: 0; display: none; }
-      .termbox { flex: 1; min-width: 0; height: 100%; padding: 4px 0 0 6px; }
+      .term { position: absolute; inset: 0; display: none; overflow: hidden; }
+      .termbox { flex: 1; min-width: 0; min-height: 0; overflow: hidden; margin: 6px 4px 14px 8px; padding: 0; }
 
       /* ---- barra de status ---- */
       #statusbar { height: 24px; flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 12px; background: var(--frame); border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); }
@@ -130,12 +135,14 @@
 
       /* ---- painel de arquivos ---- */
       #filesbtn { margin-left: auto; border: 0; border-radius: 0; background: transparent; color: var(--accent); padding: 0 14px; font-size: 13px; }
+      #reconnbtn { margin-left: auto; border: 0; border-radius: 0; background: rgba(45, 212, 191, 0.14); color: var(--accent); padding: 0 14px; font-size: 13px; font-weight: 600; }
+      #reconnbtn:hover { background: var(--accent); color: var(--bg); }
       #monbtn { border: 0; border-radius: 0; background: transparent; color: var(--muted); padding: 0 12px; font-size: 13px; }
       #monbtn:hover, #monbtn.on { color: var(--accent); }
       .term-col { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
-      .term-mon { display: none; flex: none; padding: 10px 14px; background: var(--bg-2); border-bottom: 1px solid var(--line); }
-      .term-mon.open { display: block; }
-      .files { width: clamp(260px, 36%, 400px); flex: none; display: none; flex-direction: column; border-left: 1px solid var(--line); background: var(--bg-2); font-size: 13px; }
+      .term-mon { display: none; flex: none; padding: 12px 14px; background: var(--bg-2); border-bottom: 1px solid var(--line); }
+      .term-mon.open { display: grid; gap: 12px; }
+      .files { width: clamp(260px, 36%, 400px); flex: none; display: none; flex-direction: column; min-height: 0; overflow: hidden; border-left: 1px solid var(--line); background: var(--bg-2); font-size: 13px; }
       .files button, .files input { padding: 4px 8px; font-size: 12px; }
       /* aba FTP/FTPS: so o painel de arquivos, ocupando a aba inteira */
       .term.ftp .term-col, .term.ftp .termbox { display: none; }
@@ -145,9 +152,14 @@
       .fpath { padding: 0 10px 6px; color: var(--muted); word-break: break-all; font-family: Consolas, monospace; font-size: 12px; }
       .fmk { display: none; gap: 6px; padding: 0 8px 8px; }
       .fmk input { flex: 1; }
-      .flist { flex: 1; overflow-y: auto; }
+      .flist { flex: 1; min-height: 0; overflow-y: auto; }
       .frow { display: flex; align-items: center; gap: 6px; padding: 4px 10px; }
       .frow:hover { background: var(--bg-3); }
+      .frow.sel { background: rgba(45, 212, 191, 0.12); }
+      .fchk { width: 14px; height: 14px; margin: 0; padding: 0; accent-color: var(--accent); cursor: pointer; flex: none; }
+      .fsel { display: none; align-items: center; gap: 6px; flex-wrap: wrap; padding: 6px 10px; background: rgba(45, 212, 191, 0.08); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); font-size: 12px; }
+      .fsel.on { display: flex; }
+      .fsel .fsel-info { flex: 1; min-width: 80px; color: var(--accent); font-weight: 600; }
       .frow .fname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       .frow .fname.dir { cursor: pointer; color: var(--accent); }
       .frow .fname.file { cursor: pointer; }
@@ -411,6 +423,24 @@
       .tr-acts button { padding: 3px 8px; font-size: 12px; }
       .tr-bar { grid-column: 1 / -1; height: 4px; background: var(--bg-3); border-radius: 999px; overflow: hidden; }
       .tr-bar > div { height: 100%; background: var(--accent); border-radius: 999px; }
+
+      /* ---- comparador de arquivos e pastas ---- */
+      .diff-modal { width: min(980px, 94vw); max-height: 90vh; display: flex; flex-direction: column; }
+      .diff-summary { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; font-size: 12px; color: var(--muted); }
+      .diff-counts { display: flex; gap: 8px; align-items: center; }
+      .diff-add { color: #4ade80; font-weight: 600; }
+      .diff-del { color: #fca5a5; font-weight: 600; }
+      .diff-view { flex: 1; min-height: 220px; max-height: 60vh; overflow: auto; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; font: 12px/1.55 Consolas, monospace; user-select: text; }
+      .diff-line { display: grid; grid-template-columns: 44px 44px 18px 1fr; padding: 0 8px; white-space: pre; }
+      .diff-line .ln { color: var(--muted); opacity: 0.65; text-align: right; padding-right: 8px; user-select: none; }
+      .diff-line.add { background: rgba(34, 197, 94, 0.14); color: #bbf7d0; }
+      .diff-line.del { background: rgba(248, 113, 113, 0.14); color: #fecaca; }
+      .diff-line.ctx { color: var(--muted); }
+      .cmp-badge { padding: 1px 7px; border-radius: 999px; font-size: 11px; white-space: nowrap; }
+      .cmp-badge.diff { background: #422006; color: #fcd34d; }
+      .cmp-badge.local { background: rgba(45, 212, 191, 0.16); color: var(--accent); }
+      .cmp-badge.remote { background: rgba(96, 165, 250, 0.16); color: #93c5fd; }
+      .cmp-badge.same { background: var(--bg-3); color: var(--muted); }
     </style>
   </head>
   <body>

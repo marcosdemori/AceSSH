@@ -222,6 +222,40 @@ fn save_text_file(path: String, content: String) -> Result<(), String> {
     std::fs::write(path, content).map_err(|e| e.to_string())
 }
 
+#[derive(Serialize)]
+struct LocalFileEntry {
+    name: String,
+    is_dir: bool,
+    size: u64,
+}
+
+#[tauri::command]
+fn local_list_dir(path: String) -> Result<Vec<LocalFileEntry>, String> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(&path).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let meta = entry.metadata().map_err(|e| e.to_string())?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        out.push(LocalFileEntry {
+            name,
+            is_dir: meta.is_dir(),
+            size: if meta.is_dir() { 0 } else { meta.len() },
+        });
+    }
+    out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    Ok(out)
+}
+
+#[tauri::command]
+fn local_read_text(path: String) -> Result<String, String> {
+    let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+    if meta.len() > 2 * 1024 * 1024 {
+        return Err("arquivo local maior que 2 MB para comparação de texto".into());
+    }
+    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    String::from_utf8(bytes).map_err(|_| "arquivo local não é texto UTF-8".into())
+}
+
 #[tauri::command]
 async fn sftp_read_text(engine: Eng<'_>, id: u32, path: String) -> Result<TextFile, String> {
     engine.sftp_read_text(id, &path).await
@@ -534,6 +568,8 @@ fn main() {
             sftp_upload_dir,
             sftp_download_dir,
             save_text_file,
+            local_list_dir,
+            local_read_text,
             local_open,
             local_write,
             local_resize,

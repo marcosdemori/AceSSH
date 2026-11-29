@@ -540,6 +540,14 @@ let activeTab = null;         // null = formulario
 function renderTabs() {
   tabsEl.style.display = tabs.length ? "flex" : "none";
   tabsEl.replaceChildren();
+  const hb = document.createElement("button");
+  hb.id = "homebtn";
+  hb.type = "button";
+  hb.textContent = "Início";
+  hb.title = "Voltar para a tela inicial sem fechar as sessões";
+  if (!activeTab) hb.className = "active";
+  hb.addEventListener("click", () => activate(null));
+  tabsEl.appendChild(hb);
   for (const t of tabs) {
     const el = document.createElement("div");
     el.className = "tab" + (t === activeTab ? " active" : "") + (t.closed ? " closed" : "");
@@ -575,6 +583,13 @@ function renderTabs() {
     mb.textContent = activeTab.monOpen ? "Ocultar monitor" : "Monitoramento";
     mb.addEventListener("click", () => toggleMonitor(activeTab));
     tabsEl.append(fb, mb);
+  } else if (activeTab && activeTab.closed && activeTab.host && !activeTab.local && !activeTab.reconnecting) {
+    const rb = document.createElement("button");
+    rb.id = "reconnbtn";
+    rb.type = "button";
+    rb.textContent = "Reconectar";
+    rb.addEventListener("click", () => manualReconnectTab(activeTab));
+    tabsEl.appendChild(rb);
   }
 }
 
@@ -967,7 +982,9 @@ function buildFilesPanel(tab) {
         await uploadItems(tab, [dir]);
       } catch (e) { fstatus(tab, String(e), true); }
     });
-    head.append(upDir);
+    const cmpDir = mkBtn("Comparar pasta", "Comparar esta pasta do servidor com uma pasta local");
+    cmpDir.addEventListener("click", () => openFolderCompareModal(tab));
+    head.append(upDir, cmpDir);
   }
   head.append(mk);
   const trBtn = mkBtn("Transferências", "Ver transferências em andamento, concluídas e com erro");
@@ -981,6 +998,19 @@ function buildFilesPanel(tab) {
   mkinput.placeholder = "Nome da nova pasta";
   const mkok = mkBtn("Criar");
   mkrow.append(mkinput, mkok);
+  const selBar = document.createElement("div");
+  selBar.className = "fsel";
+  const selAllChk = document.createElement("input");
+  selAllChk.type = "checkbox";
+  selAllChk.className = "fchk";
+  selAllChk.title = "Selecionar todos";
+  const selInfo = document.createElement("span");
+  selInfo.className = "fsel-info";
+  const selDl = mkBtn("Baixar", "Baixar todos os selecionados");
+  const selDel = mkBtn("Excluir", "Excluir todos os selecionados");
+  selDel.className = "danger";
+  const selClr = mkBtn("×", "Limpar seleção");
+  selBar.append(selAllChk, selInfo, selDl, selDel, selClr);
   const list = document.createElement("div");
   list.className = "flist";
   const bar = document.createElement("div");
@@ -995,8 +1025,85 @@ function buildFilesPanel(tab) {
   const queue = document.createElement("div");
   queue.className = "fq";
   queue.style.display = "none";
-  el.append(head, path, mkrow, list, queue, bar, status, webFile);
-  tab.fp = { el, path, list, status, bar, queue, trBtn };
+  el.append(head, path, mkrow, selBar, list, queue, bar, status, webFile);
+  tab.selectedFiles = new Set();
+  tab.lastCheckedIdx = -1;
+  tab.fp = { el, path, list, status, bar, queue, trBtn, selBar, selAllChk, selInfo, selDl, selDel };
+
+  selAllChk.addEventListener("change", () => {
+    tab.selectedFiles.clear();
+    if (selAllChk.checked) for (const f of tab.entries) tab.selectedFiles.add(f.name);
+    renderFiles(tab);
+  });
+  selClr.addEventListener("click", () => {
+    tab.selectedFiles.clear();
+    tab.lastCheckedIdx = -1;
+    renderFiles(tab);
+  });
+  selDl.addEventListener("click", async () => {
+    const picked = tab.entries.filter((f) => tab.selectedFiles.has(f.name));
+    if (!picked.length) return;
+    if (!isTauri) {
+      for (const f of picked.filter((x) => !x.is_dir)) {
+        try {
+          const remote = joinPath(tab.cwd, f.name);
+          const ticket = await invoke("download_ticket", { id: tab.id, remote });
+          const a = document.createElement("a");
+          a.href = `/api/download?ticket=${encodeURIComponent(ticket)}`;
+          a.download = f.name;
+          a.click();
+        } catch (e) { fstatus(tab, String(e), true); }
+      }
+      return;
+    }
+    try {
+      const dest = await open({ multiple: false, directory: true, title: `Onde salvar ${picked.length} itens?` });
+      if (!dest) return;
+      const sep = dest.includes("\\") ? "\\" : "/";
+      for (const f of picked) {
+        const remote = joinPath(tab.cwd, f.name);
+        if (f.is_dir) {
+          enqueue(tab, f.name, `\u2B07 ${f.name}/`, (job) =>
+            invoke("sftp_download_dir", { id: tab.id, remote, localParent: dest, transferId: job.tid }));
+        } else {
+          const local = dest.endsWith(sep) ? dest + f.name : dest + sep + f.name;
+          enqueue(tab, f.name, `\u2B07 ${f.name}`, (job) =>
+            invoke("sftp_download", { id: tab.id, remote, local, transferId: job.tid }));
+        }
+      }
+      tab.selectedFiles.clear();
+      renderFiles(tab);
+    } catch (e) { fstatus(tab, String(e), true); }
+  });
+  selDel.addEventListener("click", async () => {
+    const picked = tab.entries.filter((f) => tab.selectedFiles.has(f.name));
+    if (!picked.length) return;
+    const dirs = picked.filter((f) => f.is_dir).length;
+    const extra = dirs ? ` (inclui ${pl(dirs, "pasta", "pastas")} com todo o conteúdo)` : "";
+    const ok = await confirmDialog(
+      "Excluir selecionados",
+      `Excluir ${pl(picked.length, "item", "itens")}${extra}? Essa ação não pode ser desfeita.`,
+      `Excluir (${picked.length})`,
+      true,
+      true
+    );
+    if (!ok) return;
+    let errs = 0;
+    for (let i = 0; i < picked.length; i++) {
+      const f = picked[i];
+      fstatus(tab, `Excluindo ${i + 1}/${picked.length}: ${f.name}…`);
+      try {
+        await invoke("sftp_remove", { id: tab.id, path: joinPath(tab.cwd, f.name), isDir: f.is_dir });
+      } catch (e) {
+        errs++;
+        showToast("err", `Erro ao excluir ${f.name}`, String(e));
+      }
+    }
+    tab.selectedFiles.clear();
+    tab.lastCheckedIdx = -1;
+    await loadFiles(tab, tab.cwd);
+    if (!errs) showToast("ok", `${pl(picked.length, "item excluído", "itens excluídos")}`, tab.title);
+  });
   webFile.addEventListener("change", () => {
     const files = [...webFile.files];
     webFile.value = "";
@@ -1011,7 +1118,7 @@ function buildFilesPanel(tab) {
     });
   }
 
-  up.addEventListener("click", () => tab.cwd && loadFiles(tab, parentPath(tab.cwd)));
+  up.addEventListener("click", () => { tab.selectedFiles.clear(); tab.lastCheckedIdx = -1; if (tab.cwd) loadFiles(tab, parentPath(tab.cwd)); });
   refresh.addEventListener("click", () => loadFiles(tab, tab.cwd));
   mk.addEventListener("click", () => {
     mkrow.style.display = mkrow.style.display === "flex" ? "none" : "flex";
@@ -1071,13 +1178,17 @@ async function openEditor(tab, f) {
   save_.type = "button";
   save_.className = "primary";
   save_.textContent = "Salvar";
+  const cmp = document.createElement("button");
+  cmp.type = "button";
+  cmp.textContent = "Comparar com local";
+  cmp.addEventListener("click", () => compareWithLocal(tab, f, ta.value));
   const reload = document.createElement("button");
   reload.type = "button";
   reload.textContent = "Recarregar";
   const close = document.createElement("button");
   close.type = "button";
   close.textContent = "Fechar";
-  head.append(title, state, reload, save_, close);
+  head.append(title, state, cmp, reload, save_, close);
   const ta = document.createElement("textarea");
   ta.className = "editor-text";
   ta.spellcheck = false;
@@ -1136,18 +1247,392 @@ async function openEditor(tab, f) {
   });
 }
 
+// ---------- comparador de arquivos e pastas (Diff Local <-> Remoto) ----------
+function computeLineDiff(remoteText, localText) {
+  const a = remoteText.replace(/\r\n/g, "\n").split("\n");
+  const b = localText.replace(/\r\n/g, "\n").split("\n");
+  // Trim prefixo/sufixo comum para manter LCS rapido mesmo em arquivos grandes
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
+  let endA = a.length - 1;
+  let endB = b.length - 1;
+  while (endA >= start && endB >= start && a[endA] === b[endB]) { endA--; endB--; }
+
+  const out = [];
+  for (let i = 0; i < start; i++) out.push({ type: "ctx", la: i + 1, lb: i + 1, text: a[i] });
+
+  const midA = a.slice(start, endA + 1);
+  const midB = b.slice(start, endB + 1);
+  if (midA.length * midB.length > 2_000_000) {
+    for (let i = 0; i < midA.length; i++) out.push({ type: "del", la: start + i + 1, lb: "", text: midA[i] });
+    for (let j = 0; j < midB.length; j++) out.push({ type: "add", la: "", lb: start + j + 1, text: midB[j] });
+  } else {
+    const m = midA.length;
+    const n = midB.length;
+    const dp = Array.from({ length: m + 1 }, () => new Uint32Array(n + 1));
+    for (let i = m - 1; i >= 0; i--) {
+      for (let j = n - 1; j >= 0; j--) {
+        dp[i][j] = midA[i] === midB[j] ? 1 + dp[i + 1][j + 1] : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (midA[i] === midB[j]) {
+        out.push({ type: "ctx", la: start + i + 1, lb: start + j + 1, text: midA[i] });
+        i++; j++;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        out.push({ type: "del", la: start + i + 1, lb: "", text: midA[i] });
+        i++;
+      } else {
+        out.push({ type: "add", la: "", lb: start + j + 1, text: midB[j] });
+        j++;
+      }
+    }
+    while (i < m) { out.push({ type: "del", la: start + i + 1, lb: "", text: midA[i] }); i++; }
+    while (j < n) { out.push({ type: "add", la: "", lb: start + j + 1, text: midB[j] }); j++; }
+  }
+
+  for (let k = 1; endA + k < a.length; k++) {
+    out.push({ type: "ctx", la: endA + k + 1, lb: endB + k + 1, text: a[endA + k] });
+  }
+  return out;
+}
+
+function showDiffModal(tab, remotePath, remoteContent, localName, localContent, onUploadLocal = null) {
+  const rows = computeLineDiff(remoteContent, localContent);
+  const adds = rows.filter((r) => r.type === "add").length;
+  const dels = rows.filter((r) => r.type === "del").length;
+  let onlyChanges = false;
+
+  const back = document.createElement("div");
+  back.className = "modal-back";
+  const box = document.createElement("div");
+  box.className = "modal diff-modal";
+  box.setAttribute("role", "dialog");
+  box.setAttribute("aria-modal", "true");
+
+  const head = el("div", "form-head");
+  const h = el("h3", "", `Comparar: ${remotePath.split("/").pop()} (Remoto ↔ ${localName})`);
+  const x = el("button", "iconbtn", "×");
+  x.type = "button";
+  head.append(h, x);
+
+  const summary = el("div", "diff-summary");
+  const counts = el("div", "diff-counts");
+  if (!adds && !dels) {
+    counts.appendChild(el("span", "diff-add", "✓ Arquivos idênticos"));
+  } else {
+    counts.append(
+      el("span", "diff-add", `+${adds} no local`),
+      el("span", "diff-del", `-${dels} no servidor`)
+    );
+  }
+  const toggleBtn = el("button", "pill", "Só alterações");
+  toggleBtn.type = "button";
+  summary.append(counts, toggleBtn);
+
+  const view = el("div", "diff-view");
+  const renderRows = () => {
+    view.replaceChildren();
+    const list = onlyChanges ? rows.filter((r) => r.type !== "ctx") : rows;
+    if (!list.length) {
+      view.appendChild(el("div", "telem-sub", "Nenhuma diferença encontrada."));
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const r of list) {
+      const line = el("div", `diff-line ${r.type}`);
+      const sig = r.type === "add" ? "+" : r.type === "del" ? "-" : " ";
+      line.append(el("span", "ln", String(r.la)), el("span", "ln", String(r.lb)), el("span", "", sig), el("span", "", r.text));
+      frag.appendChild(line);
+    }
+    view.appendChild(frag);
+  };
+
+  const foot = el("div", "modal-btns");
+  foot.style.marginTop = "12px";
+  if ((adds || dels) && onUploadLocal) {
+    const pushBtn = el("button", "primary", "Enviar local para o servidor");
+    pushBtn.type = "button";
+    pushBtn.addEventListener("click", async () => {
+      if (!(await confirmDialog("Sobrescrever no servidor", `Enviar "${localName}" para substituir "${remotePath}"?`, "Enviar", true))) return;
+      close();
+      await onUploadLocal();
+    });
+    foot.appendChild(pushBtn);
+  }
+  const closeBtn = el("button", "", "Fechar");
+  closeBtn.type = "button";
+  foot.appendChild(closeBtn);
+  box.append(head, summary, view, foot);
+  back.appendChild(box);
+  document.body.appendChild(back);
+
+  const close = () => { document.removeEventListener("keydown", onKey, true); back.remove(); };
+  const onKey = (e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); } };
+  document.addEventListener("keydown", onKey, true);
+  x.addEventListener("click", close);
+  closeBtn.addEventListener("click", close);
+  back.addEventListener("click", (e) => { if (e.target === back) close(); });
+  toggleBtn.addEventListener("click", () => {
+    onlyChanges = !onlyChanges;
+    toggleBtn.classList.toggle("on", onlyChanges);
+    renderRows();
+  });
+  renderRows();
+}
+
+async function compareWithLocal(tab, f, overrideRemoteContent = null) {
+  const remotePath = joinPath(tab.cwd, f.name);
+  let localName = "";
+  let localContent = "";
+  let localPath = null;
+  let webFileObj = null;
+
+  if (isTauri) {
+    try {
+      localPath = await open({ multiple: false, directory: false, title: `Comparar "${f.name}" com arquivo local` });
+      if (!localPath) return;
+      localName = localPath.split(/[\\/]/).pop();
+      fstatus(tab, `Comparando ${f.name}…`);
+      localContent = await invoke("local_read_text", { path: localPath });
+    } catch (e) { return fstatus(tab, String(e), true); }
+  } else {
+    const inp = document.createElement("input");
+    inp.type = "file";
+    const picked = await new Promise((resolve) => {
+      inp.onchange = () => resolve(inp.files?.[0] || null);
+      inp.click();
+    });
+    if (!picked) return;
+    webFileObj = picked;
+    localName = picked.name;
+    if (picked.size > 2 * 1024 * 1024) return fstatus(tab, "arquivo local maior que 2 MB", true);
+    localContent = await picked.text();
+  }
+
+  let remoteContent = overrideRemoteContent;
+  if (remoteContent === null) {
+    try {
+      const rf = await invoke("sftp_read_text", { id: tab.id, path: remotePath });
+      remoteContent = rf.content;
+    } catch (e) { return fstatus(tab, String(e), true); }
+  }
+  fstatus(tab, "");
+
+  showDiffModal(tab, remotePath, remoteContent, localName, localContent, async () => {
+    if (isTauri && localPath) {
+      enqueue(tab, f.name, `⬆ ${f.name}`, (job) =>
+        invoke("sftp_upload", { id: tab.id, local: localPath, remoteDir: tab.cwd, transferId: job.tid }));
+    } else if (webFileObj) {
+      enqueue(tab, f.name, `⬆ ${f.name}`, async (job) => {
+        job.abort = new AbortController();
+        const q = new URLSearchParams({ id: tab.id, dir: tab.cwd, name: f.name });
+        const r = await fetch(`/api/upload?${q}`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${webToken()}` },
+          body: webFileObj,
+          signal: job.abort.signal,
+        });
+        if (!r.ok) throw new Error(await r.text());
+      });
+    }
+  });
+}
+
+async function openFolderCompareModal(tab) {
+  if (!isTauri || !tab.cwd) return;
+  let localDir = null;
+  let localEntries = [];
+  try {
+    localDir = await open({ multiple: false, directory: true, title: `Comparar "${tab.cwd}" com pasta local` });
+    if (!localDir) return;
+    fstatus(tab, "Comparando pastas…");
+    localEntries = await invoke("local_list_dir", { path: localDir });
+  } catch (e) { return fstatus(tab, String(e), true); }
+  fstatus(tab, "");
+
+  const sep = localDir.includes("\\") ? "\\" : "/";
+  const joinLocal = (n) => (localDir.endsWith(sep) ? localDir + n : localDir + sep + n);
+  const remoteMap = new Map(tab.entries.map((e) => [e.name, e]));
+  const localMap = new Map(localEntries.map((e) => [e.name, e]));
+  const names = [...new Set([...localMap.keys(), ...remoteMap.keys()])].sort((a, b) => a.localeCompare(b, "pt-BR"));
+  const items = names.map((name) => {
+    const l = localMap.get(name);
+    const r = remoteMap.get(name);
+    let status = "same";
+    if (l && !r) status = "local";
+    else if (!l && r) status = "remote";
+    else if (l.is_dir !== r.is_dir || (!l.is_dir && l.size !== r.size)) status = "diff";
+    return { name, l, r, status };
+  });
+
+  let filter = "changed"; // all | changed | local | remote | same
+  const back = document.createElement("div");
+  back.className = "modal-back";
+  const box = document.createElement("div");
+  box.className = "modal diff-modal";
+  box.setAttribute("role", "dialog");
+  box.setAttribute("aria-modal", "true");
+
+  const head = el("div", "form-head");
+  head.append(el("h3", "", `Comparar pasta — ${tab.cwd}`), (() => { const b = el("button", "iconbtn", "×"); b.type = "button"; b.addEventListener("click", close); return b; })());
+  const sub = el("div", "telem-sub", `Local: ${localDir}`);
+  sub.style.marginBottom = "10px";
+
+  const tabsRow = el("div", "tr-tabs");
+  const list = el("div", "tr-list");
+  const foot = el("div", "modal-btns");
+  foot.style.marginTop = "12px";
+
+  const sendChanged = items.filter((x) => x.status === "local" || x.status === "diff");
+  if (sendChanged.length) {
+    const sendAllBtn = el("button", "primary", `Enviar novos e diferentes (${sendChanged.length})`);
+    sendAllBtn.type = "button";
+    sendAllBtn.addEventListener("click", () => {
+      for (const it of sendChanged) {
+        const lp = joinLocal(it.name);
+        enqueue(tab, it.name, `⬆ ${it.name}`, (job) =>
+          invoke("sftp_upload", { id: tab.id, local: lp, remoteDir: tab.cwd, transferId: job.tid }));
+      }
+      close();
+    });
+    foot.appendChild(sendAllBtn);
+  }
+  const closeBtn = el("button", "", "Fechar");
+  closeBtn.type = "button";
+  closeBtn.addEventListener("click", close);
+  foot.appendChild(closeBtn);
+  box.append(head, sub, tabsRow, list, foot);
+  back.appendChild(box);
+  document.body.appendChild(back);
+
+  function close() { document.removeEventListener("keydown", onKey, true); back.remove(); }
+  const onKey = (e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); } };
+  document.addEventListener("keydown", onKey, true);
+  back.addEventListener("click", (e) => { if (e.target === back) close(); });
+
+  const render = () => {
+    const cChanged = items.filter((x) => x.status === "local" || x.status === "diff").length;
+    const cLocal = items.filter((x) => x.status === "local").length;
+    const cRemote = items.filter((x) => x.status === "remote").length;
+    const cSame = items.filter((x) => x.status === "same").length;
+    tabsRow.replaceChildren();
+    for (const [k, lbl] of [
+      ["changed", `Novos/Diferentes (${cChanged})`],
+      ["all", `Todos (${items.length})`],
+      ["local", `Só no local (${cLocal})`],
+      ["remote", `Só no servidor (${cRemote})`],
+      ["same", `Iguais (${cSame})`],
+    ]) {
+      const b = el("button", "pill" + (filter === k ? " on" : ""), lbl);
+      b.type = "button";
+      b.addEventListener("click", () => { filter = k; render(); });
+      tabsRow.appendChild(b);
+    }
+
+    const shown = items.filter((x) => filter === "all" || (filter === "changed" ? (x.status === "local" || x.status === "diff") : x.status === filter));
+    list.replaceChildren();
+    if (!shown.length) {
+      list.appendChild(el("div", "telem-sub", "Nenhum item nesta categoria."));
+      return;
+    }
+    for (const it of shown) {
+      const row = el("div", "tr-row");
+      const badgeTxt = { local: "Só no local", remote: "Só no servidor", diff: "Diferente", same: "Igual" }[it.status];
+      const badge = el("span", `cmp-badge ${it.status}`, badgeTxt);
+      const info = el("div", "tr-info");
+      const isDir = it.l?.is_dir || it.r?.is_dir;
+      info.appendChild(el("div", "tr-name", (isDir ? "📁 " : "") + it.name));
+      const lSz = it.l ? (it.l.is_dir ? "pasta" : humanSize(it.l.size)) : "—";
+      const rSz = it.r ? (it.r.is_dir ? "pasta" : humanSize(it.r.size)) : "—";
+      info.appendChild(el("div", "tr-sub", `Local: ${lSz} · Servidor: ${rSz}`));
+
+      const acts = el("div", "tr-acts");
+      if (it.l && it.r && !isDir) {
+        const diffBtn = el("button", "", "Diff");
+        diffBtn.type = "button";
+        diffBtn.addEventListener("click", async () => {
+          try {
+            const lp = joinLocal(it.name);
+            const lc = await invoke("local_read_text", { path: lp });
+            const rp = joinPath(tab.cwd, it.name);
+            const rf = await invoke("sftp_read_text", { id: tab.id, path: rp });
+            showDiffModal(tab, rp, rf.content, it.name, lc, async () => {
+              enqueue(tab, it.name, `⬆ ${it.name}`, (job) =>
+                invoke("sftp_upload", { id: tab.id, local: lp, remoteDir: tab.cwd, transferId: job.tid }));
+            });
+          } catch (e) { statusNote(String(e)); }
+        });
+        acts.appendChild(diffBtn);
+      }
+      if (it.status === "local" || it.status === "diff") {
+        const upBtn = el("button", "", "Enviar");
+        upBtn.type = "button";
+        upBtn.addEventListener("click", () => {
+          const lp = joinLocal(it.name);
+          enqueue(tab, it.name, `⬆ ${it.name}`, (job) =>
+            invoke("sftp_upload", { id: tab.id, local: lp, remoteDir: tab.cwd, transferId: job.tid }));
+        });
+        acts.appendChild(upBtn);
+      }
+      row.append(badge, info, acts);
+      list.appendChild(row);
+    }
+  };
+  render();
+}
+
+function updateSelBar(tab) {
+  const { selBar, selAllChk, selInfo, selDl, selDel } = tab.fp;
+  const valid = new Set(tab.entries.map((e) => e.name));
+  for (const n of [...tab.selectedFiles]) if (!valid.has(n)) tab.selectedFiles.delete(n);
+  const n = tab.selectedFiles.size;
+  selBar.classList.toggle("on", n > 0);
+  if (n > 0) {
+    selAllChk.checked = n === tab.entries.length && tab.entries.length > 0;
+    selAllChk.indeterminate = n > 0 && n < tab.entries.length;
+    selInfo.textContent = pl(n, "selecionado", "selecionados");
+    selDl.textContent = `Baixar (${n})`;
+    selDel.textContent = `Excluir (${n})`;
+  }
+}
+
 function renderFiles(tab) {
   const { path, list } = tab.fp;
   path.textContent = tab.cwd;
+  updateSelBar(tab);
   list.replaceChildren();
-  for (const f of tab.entries) {
+  tab.entries.forEach((f, idx) => {
+    const isSel = tab.selectedFiles.has(f.name);
     const row = document.createElement("div");
-    row.className = "frow";
+    row.className = "frow" + (isSel ? " sel" : "");
+    const chk = document.createElement("input");
+    chk.type = "checkbox";
+    chk.className = "fchk";
+    chk.checked = isSel;
+    chk.title = "Selecionar (Shift+clique para selecionar intervalo)";
+    chk.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (e.shiftKey && tab.lastCheckedIdx >= 0 && tab.lastCheckedIdx < tab.entries.length) {
+        const [a, b] = [Math.min(tab.lastCheckedIdx, idx), Math.max(tab.lastCheckedIdx, idx)];
+        for (let k = a; k <= b; k++) {
+          if (chk.checked) tab.selectedFiles.add(tab.entries[k].name);
+          else tab.selectedFiles.delete(tab.entries[k].name);
+        }
+      } else {
+        if (chk.checked) tab.selectedFiles.add(f.name);
+        else tab.selectedFiles.delete(f.name);
+      }
+      tab.lastCheckedIdx = idx;
+      renderFiles(tab);
+    });
     const name = document.createElement("span"); // textContent: nomes vem do servidor
     name.className = "fname" + (f.is_dir ? " dir" : "");
     name.textContent = (f.is_dir ? "📁 " : "") + f.name;
     name.title = f.name;
-    if (f.is_dir) name.addEventListener("click", () => loadFiles(tab, joinPath(tab.cwd, f.name)));
+    if (f.is_dir) name.addEventListener("click", () => { tab.selectedFiles.clear(); tab.lastCheckedIdx = -1; loadFiles(tab, joinPath(tab.cwd, f.name)); });
     else {
       name.classList.add("file");
       name.title = `${f.name} — clique para abrir e editar`;
@@ -1156,9 +1641,11 @@ function renderFiles(tab) {
     const size = document.createElement("span");
     size.className = "fsize";
     size.textContent = f.is_dir ? "" : humanSize(f.size);
-    row.append(name, size);
+    row.append(chk, name, size);
 
     if (!f.is_dir) {
+      const cmpBtn = mkBtn("⇄", "Comparar com arquivo local (Diff)");
+      cmpBtn.addEventListener("click", () => compareWithLocal(tab, f));
       const dl = mkBtn("⬇", "Baixar");
       dl.addEventListener("click", async () => {
         try {
@@ -1177,7 +1664,7 @@ function renderFiles(tab) {
             invoke("sftp_download", { id: tab.id, remote, local, transferId: job.tid }));
         } catch (e) { fstatus(tab, String(e), true); }
       });
-      row.appendChild(dl);
+      row.append(cmpBtn, dl);
     }
 
     if (f.is_dir && isTauri) {
@@ -1239,7 +1726,7 @@ function renderFiles(tab) {
     });
     row.appendChild(del);
     list.appendChild(row);
-  }
+  });
 }
 
 async function loadFiles(tab, path = null) {
@@ -1314,16 +1801,33 @@ function createTab(title) {
   term.loadAddon(fit);
   const search = new SearchAddon();
   term.loadAddon(search);
-  const tab = { id: null, title, el, monEl, term, fit, search, queue: [], pumping: false, closed: false, filesOpen: false, monOpen: false, monPaused: false, metrics: null, history: { cpu: [], mem: [], rx: [], tx: [] }, cwd: null, entries: [], fp: null };
+  const tab = { id: null, title, el, monEl, term, fit, search, queue: [], pumping: false, closed: false, idleClosed: false, lastActivity: Date.now(), filesOpen: false, monOpen: false, monPaused: false, metrics: null, history: { cpu: [], mem: [], rx: [], tx: [] }, cwd: null, entries: [], fp: null };
   buildFilesPanel(tab);
   el.appendChild(tab.fp.el);
   tabs.push(tab);
   activate(tab); // precisa estar visivel antes de abrir/medir o terminal
   term.open(box);
   fit.fit();
+  if (typeof ResizeObserver !== "undefined") {
+    let fitRaf = 0;
+    const ro = new ResizeObserver(() => {
+      if (tab !== activeTab && tab !== splitTab) return;
+      cancelAnimationFrame(fitRaf);
+      fitRaf = requestAnimationFrame(() => {
+        if (box.clientWidth > 0 && box.clientHeight > 0) fit.fit();
+      });
+    });
+    ro.observe(box);
+    tab._ro = ro;
+  }
 
   term.onData((d) => {
+    if (tab.closed && tab.host && !tab.local && !tab.ftp && !tab.reconnecting && d === "\r") {
+      manualReconnectTab(tab);
+      return;
+    }
     if (tab.id === null || tab.closed || tab.ftp) return;
+    tab.lastActivity = Date.now();
     const bytes = Array.from(encoder.encode(d));
     // Em modo broadcast, a digitacao vai para todas as sessoes ativas.
     const targets = broadcast ? tabs.filter((t) => t.id !== null && !t.closed && !t.ftp) : [tab];
@@ -1365,6 +1869,7 @@ function removeTab(tab) {
   if (i >= 0) tabs.splice(i, 1);
   if (tab.id !== null) tabsById.delete(tab.id);
   if (splitTab === tab) splitTab = null;
+  if (tab._ro) tab._ro.disconnect();
   tab.term.dispose();
   tab.el.remove();
   persistTabs();
@@ -1435,6 +1940,7 @@ async function setupEvents() {
   await listen("ssh-closed", (e) => {
     const tab = tabsById.get(e.payload.id);
     if (!tab) return;
+    if (tab.idleClosed) return;
     tab.closed = true;
     renderTabs();
     if (e.payload.lost && autoReconnect && tab.host && !tab.reconnecting) {
@@ -1442,7 +1948,7 @@ async function setupEvents() {
       return;
     }
     persistTabs();
-    tab.term.write("\r\n\x1b[33m[sessão encerrada — feche a aba]\x1b[0m\r\n");
+    tab.term.write("\r\n\x1b[33m[sessão encerrada — clique em Reconectar ou pressione Enter]\x1b[0m\r\n");
   });
 }
 const eventsReady = setupEvents();
@@ -2620,14 +3126,23 @@ const MENUS = [
     { label: "Dividir a tela (duas sessões)", run: toggleSplit },
     { label: "Enviar para todas as abas (broadcast)", run: toggleBroadcast },
     { label: "Ligar/desligar reconexão automática", run: toggleAutoReconnect },
+    { label: "Inatividade", items: [
+      { label: "Desligado", checked: () => idleMinutes === 0, run: () => setIdleTimeout(0) },
+      { label: "15 min", checked: () => idleMinutes === 15, run: () => setIdleTimeout(15) },
+      { label: "30 min", checked: () => idleMinutes === 30, run: () => setIdleTimeout(30) },
+      { label: "1 hora", checked: () => idleMinutes === 60, run: () => setIdleTimeout(60) },
+    ] },
     { label: "Servidores conhecidos…", run: showKnownHosts },
     ...(isTauri ? [{ label: "Túneis de porta…", run: showTunnels }, { label: "Registrar sessão em arquivo (liga/desliga)", run: toggleLog }] : []),
     "-",
-    ...Object.entries(THEMES).map(([key, t]) => ({ label: `Tema: ${t.label}`, run: () => setTheme(key) })),
-    "-",
-    { label: "Aumentar fonte do terminal", run: () => zoomTerm(1) },
-    { label: "Diminuir fonte do terminal", run: () => zoomTerm(-1) },
-    { label: "Tamanho padrão da fonte", run: () => zoomTerm(0) },
+    { label: "Tema", items: Object.entries(THEMES).map(([key, t]) => ({
+      label: t.label, checked: () => themeName === key, run: () => setTheme(key),
+    })) },
+    { label: "Fonte do terminal", items: [
+      { label: "Aumentar fonte", run: () => zoomTerm(1) },
+      { label: "Diminuir fonte", run: () => zoomTerm(-1) },
+      { label: "Tamanho padrão", run: () => zoomTerm(0) },
+    ] },
   ] },
   { label: "Ajuda", items: [
     { label: "Atalhos de teclado", run: showShortcuts },
@@ -2648,26 +3163,41 @@ function buildMenubar() {
   bar.appendChild(brand);
   const menus = [];
   const closeAll = () => menus.forEach((m) => m.classList.remove("open"));
-  for (const m of MENUS) {
-    const wrap = document.createElement("div");
-    wrap.className = "menu";
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.textContent = m.label;
-    const panel = document.createElement("div");
-    panel.className = "menu-panel";
-    for (const it of m.items) {
+  const renderItems = (container, items) => {
+    for (const it of items) {
       if (it === "-") {
         const sep = document.createElement("div");
         sep.className = "menu-sep";
-        panel.appendChild(sep);
+        container.appendChild(sep);
+        continue;
+      }
+      if (it.items) {
+        const sub = document.createElement("div");
+        sub.className = "menu-sub";
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "menu-item";
+        const l = document.createElement("span");
+        l.textContent = it.label;
+        const arr = document.createElement("span");
+        arr.className = "hint";
+        arr.textContent = "▸";
+        b.append(l, arr);
+        const subPanel = document.createElement("div");
+        subPanel.className = "menu-panel";
+        renderItems(subPanel, it.items);
+        b.addEventListener("click", (e) => { e.stopPropagation(); sub.classList.toggle("open"); });
+        sub.append(b, subPanel);
+        container.appendChild(sub);
         continue;
       }
       const b = document.createElement("button");
       b.type = "button";
       b.className = "menu-item";
       const l = document.createElement("span");
-      l.textContent = it.label;
+      let isChecked = false;
+      if (it.checked) { try { isChecked = !!it.checked(); } catch { isChecked = false; } }
+      l.textContent = (isChecked ? "✓ " : "") + it.label;
       b.appendChild(l);
       if (it.hint) {
         const hint = document.createElement("span");
@@ -2676,13 +3206,27 @@ function buildMenubar() {
         b.appendChild(hint);
       }
       b.addEventListener("click", () => { closeAll(); it.run(); });
-      panel.appendChild(b);
+      container.appendChild(b);
     }
+  };
+  for (const m of MENUS) {
+    const wrap = document.createElement("div");
+    wrap.className = "menu";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = m.label;
+    const panel = document.createElement("div");
+    panel.className = "menu-panel";
+    renderItems(panel, m.items);
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
       const was = wrap.classList.contains("open");
       closeAll();
-      if (!was) wrap.classList.add("open");
+      if (!was) {
+        panel.replaceChildren();
+        renderItems(panel, m.items);
+        wrap.classList.add("open");
+      }
     });
     btn.addEventListener("mouseenter", () => { // com um menu aberto, passar o mouse troca de menu
       if (menus.some((x) => x.classList.contains("open"))) { closeAll(); wrap.classList.add("open"); }
@@ -2785,8 +3329,9 @@ async function connectArgs(tab) {
   };
 }
 
-// ---------- reconexao automatica ----------
+// ---------- reconexao automatica, manual e timer de inatividade ----------
 let autoReconnect = true;
+let idleMinutes = 0;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function toggleAutoReconnect() {
@@ -2794,6 +3339,61 @@ function toggleAutoReconnect() {
   setPref("reconnect", autoReconnect ? "on" : "off");
   statusNote(`Reconexão automática ${autoReconnect ? "ligada" : "desligada"}.`);
 }
+
+function setIdleTimeout(mins) {
+  idleMinutes = mins;
+  setPref("idle_timeout", String(mins));
+  for (const t of tabs) t.lastActivity = Date.now();
+  statusNote(mins > 0 ? `Desconexão por inatividade: ${mins} min.` : "Desconexão por inatividade desligada.");
+}
+
+async function manualReconnectTab(tab) {
+  if (!tab || !tab.host || tab.reconnecting) return;
+  tab.reconnecting = true;
+  tab.idleClosed = false;
+  renderTabs();
+  if (!tab.ftp) tab.term.write("\r\n\x1b[36m[reconectando…]\x1b[0m");
+  try {
+    const id = await invoke("ssh_connect", { args: await connectArgs(tab) });
+    tab.id = id;
+    tabsById.set(id, tab);
+    tab.closed = false;
+    tab.reconnecting = false;
+    tab.lastActivity = Date.now();
+    for (const chunk of pending.get(id) || []) tab.term.write(chunk);
+    pending.delete(id);
+    if (tab.logPath) invoke("log_start", { id, path: tab.logPath, title: tab.title }).catch(() => { tab.logging = false; });
+    if (tab.ftp || tab.filesOpen) { tab.cwd = null; loadFiles(tab, null); }
+    else tab.term.write("\r\n\x1b[32m[reconectado]\x1b[0m\r\n");
+    renderTabs();
+    persistTabs();
+  } catch (err) {
+    tab.reconnecting = false;
+    if (!tab.ftp) tab.term.write(`\r\n\x1b[31m[falhou: ${err}]\x1b[0m\r\n`);
+    else statusNote(`Reconectar ${tab.title}: ${err}`);
+    renderTabs();
+  }
+}
+
+setInterval(() => {
+  if (!idleMinutes) return;
+  const limit = idleMinutes * 60_000;
+  const now = Date.now();
+  for (const tab of tabs) {
+    if (tab.id === null || tab.closed || tab.local || tab.reconnecting) continue;
+    if (tab.queue.some((j) => j.state === "running" || j.state === "queued")) continue;
+    if (now - tab.lastActivity < limit) continue;
+    const oldId = tab.id;
+    tab.idleClosed = true;
+    tab.closed = true;
+    tabsById.delete(oldId);
+    invoke("ssh_close", { id: oldId }).catch(() => {});
+    if (!tab.ftp) tab.term.write(`\r\n\x1b[33m[desconectado por inatividade (${idleMinutes} min) — clique em Reconectar ou pressione Enter]\x1b[0m\r\n`);
+    showToast("err", `${tab.title} desconectado`, `Inatividade de ${idleMinutes} min`, () => activate(tab));
+    renderTabs();
+    persistTabs();
+  }
+}, 15_000);
 
 async function reconnectTab(tab, oldId) {
   tab.reconnecting = true;
@@ -2982,6 +3582,7 @@ async function boot() {
   termFont = Math.min(28, Math.max(9, Number(getPref("font", 14)) || 14));
   collapsedGroups = new Set(parseList(getPref("groups.collapsed", "[]")));
   autoReconnect = getPref("reconnect", "on") !== "off";
+  idleMinutes = Math.max(0, Number(getPref("idle_timeout", "0")) || 0);
   try { favorites = new Set(await invoke("favorites_list")); } catch { /* vazio */ }
   try { recents = await invoke("recents_list"); } catch { /* vazio */ }
   homeReady = true;
