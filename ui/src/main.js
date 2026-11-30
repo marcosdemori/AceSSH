@@ -488,9 +488,24 @@ function newConnection() {
 $("save").addEventListener("click", async () => {
   const h = currentHost();
   if (!h.host || !h.user) return msg("Informe servidor e usuário.", true);
+  const oldName = selected;
+  const renaming = oldName && oldName !== h.name;
+  if (renaming && hosts.some((x) => x.name === h.name)) {
+    const ok = await confirmDialog("Substituir servidor", `Já existe um servidor chamado "${h.name}". Substituir?`, "Substituir", true);
+    if (!ok) return;
+  }
   try {
+    const wasFav = renaming && favorites.has(oldName);
     hosts = await invoke("save_host", { host: h });
+    if (renaming) {
+      hosts = await invoke("delete_host", { name: oldName });
+      if (wasFav) {
+        favorites.delete(oldName);
+        try { favorites = new Set(await invoke("favorite_set", { name: h.name, on: true })); } catch {}
+      }
+    }
     selected = h.name;
+    $("formTitle").textContent = `Editar: ${h.name}`;
     renderList();
     msg(`Salvo: ${h.name}`);
   } catch (e) { msg(String(e), true); }
