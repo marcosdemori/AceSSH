@@ -210,6 +210,23 @@ fn secs(t: std::time::SystemTime) -> Option<u64> {
     t.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs()).filter(|s| *s > 0)
 }
 
+/// Converte `modify=YYYYMMDDHHMMSS[.sss]` (UTC, RFC 3659) para segundos Unix.
+fn parse_mlsd_time(v: &str) -> Option<u64> {
+    let base = v.split('.').next()?;
+    if base.len() < 14 || !base.is_ascii() {
+        return None;
+    }
+    let y: i16 = base[0..4].parse().ok()?;
+    let mo: i8 = base[4..6].parse().ok()?;
+    let d: i8 = base[6..8].parse().ok()?;
+    let h: i8 = base[8..10].parse().ok()?;
+    let mi: i8 = base[10..12].parse().ok()?;
+    let s: i8 = base[12..14].parse().ok()?;
+    let dt = jiff::civil::DateTime::new(y, mo, d, h, mi, s, 0).ok()?;
+    let ts = jiff::tz::Offset::UTC.to_timestamp(dt).ok()?;
+    u64::try_from(ts.as_second()).ok().filter(|&x| x > 0)
+}
+
 /// Fallback para linhas MLSD que `suppaftp` nao aceita (ex.: `type=OS.unix=slink:...`).
 fn parse_mlsd_fallback(line: &str) -> Option<FileEntry> {
     let (facts, raw_name) = line.split_once(' ')?;
@@ -220,6 +237,7 @@ fn parse_mlsd_fallback(line: &str) -> Option<FileEntry> {
     let mut is_dir = false;
     let mut is_symlink = false;
     let mut size = 0u64;
+    let mut modified = None;
     for part in facts.split(';') {
         if let Some((k, v)) = part.split_once('=') {
             match k.to_ascii_lowercase().as_str() {
@@ -235,11 +253,12 @@ fn parse_mlsd_fallback(line: &str) -> Option<FileEntry> {
                     }
                 }
                 "size" => size = v.parse::<u64>().unwrap_or(0),
+                "modify" => modified = parse_mlsd_time(v),
                 _ => {}
             }
         }
     }
-    Some(FileEntry { name: name.to_string(), is_dir, is_symlink, size, modified: None })
+    Some(FileEntry { name: name.to_string(), is_dir, is_symlink, size, modified })
 }
 
 /// Lista o conteudo de `dir` (MLSD; se o servidor nao tiver, LIST em formato Unix ou DOS).
@@ -804,5 +823,17 @@ mod tests {
     fn junta_caminhos() {
         assert_eq!(join("/", "a"), "/a");
         assert_eq!(join("/x", "a"), "/x/a");
+    }
+
+    #[test]
+    fn parse_mlsd_fallback_le_modify() {
+        let e = parse_mlsd_fallback(
+            "type=OS.unix=slink:/var/www;size=42;modify=20260415123045.123; www\r\n",
+        )
+        .expect("entry");
+        assert_eq!(e.name, "www");
+        assert!(e.is_symlink);
+        assert_eq!(e.size, 42);
+        assert_eq!(e.modified, Some(1_776_256_245));
     }
 }

@@ -227,6 +227,7 @@ struct LocalFileEntry {
     name: String,
     is_dir: bool,
     size: u64,
+    modified: Option<u64>,
 }
 
 #[tauri::command]
@@ -236,10 +237,16 @@ fn local_list_dir(path: String) -> Result<Vec<LocalFileEntry>, String> {
         let entry = entry.map_err(|e| e.to_string())?;
         let meta = entry.metadata().map_err(|e| e.to_string())?;
         let name = entry.file_name().to_string_lossy().into_owned();
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
         out.push(LocalFileEntry {
             name,
             is_dir: meta.is_dir(),
             size: if meta.is_dir() { 0 } else { meta.len() },
+            modified,
         });
     }
     out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));

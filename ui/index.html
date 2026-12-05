@@ -142,14 +142,20 @@
       .term-col { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
       .term-mon { display: none; flex: none; padding: 12px 14px; background: var(--bg-2); border-bottom: 1px solid var(--line); }
       .term-mon.open { display: grid; gap: 12px; }
-      .files { width: clamp(260px, 36%, 400px); flex: none; display: none; flex-direction: column; min-height: 0; overflow: hidden; border-left: 1px solid var(--line); background: var(--bg-2); font-size: 13px; }
+      .files { position: relative; width: clamp(300px, 40%, 480px); flex: none; display: none; flex-direction: column; min-height: 0; overflow: hidden; border-left: 1px solid var(--line); background: var(--bg-2); font-size: 13px; }
+      .fresize { position: absolute; left: 0; top: 0; bottom: 0; width: 5px; cursor: col-resize; z-index: 5; }
+      .fresize:hover, .fresize.on { background: var(--accent); opacity: 0.65; }
       .files button, .files input { padding: 4px 8px; font-size: 12px; }
       /* aba FTP/FTPS: so o painel de arquivos, ocupando a aba inteira */
       .term.ftp .term-col, .term.ftp .termbox { display: none; }
-      .term.ftp .files { flex: 1; width: auto; border-left: 0; }
+      .term.ftp .files { flex: 1; width: auto !important; border-left: 0; }
+      .term.ftp .fresize { display: none; }
       .fwarn { margin: 8px 8px 0; padding: 6px 8px; border-radius: 6px; background: #422006; color: #fcd34d; font-size: 12px; }
       .fhead { display: flex; gap: 6px; padding: 8px; flex-wrap: wrap; }
       .fpath { padding: 0 10px 6px; color: var(--muted); word-break: break-all; font-family: Consolas, monospace; font-size: 12px; }
+      .ffilter { padding: 0 8px 6px; }
+      .ffilter input { width: 100%; }
+      .fempty { padding: 14px 10px; color: var(--muted); font-size: 12px; text-align: center; }
       .fmk { display: none; gap: 6px; padding: 0 8px 8px; }
       .fmk input { flex: 1; }
       .flist { flex: 1; min-height: 0; overflow-y: auto; }
@@ -160,13 +166,25 @@
       .fsel { display: none; align-items: center; gap: 6px; flex-wrap: wrap; padding: 6px 10px; background: rgba(45, 212, 191, 0.08); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); font-size: 12px; }
       .fsel.on { display: flex; }
       .fsel .fsel-info { flex: 1; min-width: 80px; color: var(--accent); font-weight: 600; }
+      .fcols { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 6px; padding: 4px 10px; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); background: var(--bg-2); }
+      .fcols .fcols-lead { width: 38px; flex: none; }
+      .fcols .fcols-acts { width: 102px; flex: none; }
+      .fcols .fcol { padding: 2px 0; border: 0; background: transparent; color: var(--muted); font-size: 11px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+      .fcols .fcol:hover, .fcols .fcol.on { color: var(--accent); }
+      .fcols .fcol-name { flex: 1; text-align: left; }
+      .fcols .fcol-date { width: 84px; text-align: right; flex: none; }
+      .fcols .fcol-size { width: 56px; text-align: right; flex: none; }
+      .frow .fico { width: 18px; flex: none; text-align: center; font-size: 13px; line-height: 1; user-select: none; }
+      .frow .fico.file { opacity: 0.78; }
       .frow .fname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       .frow .fname.dir { cursor: pointer; color: var(--accent); }
       .frow .fname.file { cursor: pointer; }
       .frow .fname.file:hover { text-decoration: underline; }
-      .frow .fsize { color: var(--muted); font-size: 11px; width: 64px; text-align: right; }
-      .frow button { padding: 2px 6px; border: 0; background: transparent; color: var(--muted); }
-      .frow button:hover { color: var(--text); }
+      .frow .fdate { color: var(--muted); font-size: 11px; width: 84px; text-align: right; white-space: nowrap; flex: none; font-variant-numeric: tabular-nums; }
+      .frow .fsize { color: var(--muted); font-size: 11px; width: 56px; text-align: right; white-space: nowrap; flex: none; font-variant-numeric: tabular-nums; }
+      .frow .facts { width: 102px; flex: none; display: flex; align-items: center; justify-content: flex-end; gap: 2px; }
+      .frow .facts button { width: 24px; height: 22px; padding: 0; border: 0; background: transparent; color: var(--muted); display: grid; place-items: center; flex: none; }
+      .frow .facts button:hover { color: var(--text); }
       .fstatus { padding: 6px 10px; border-top: 1px solid var(--line); color: var(--muted); min-height: 1.4em; }
       .fstatus.err { color: var(--danger); }
       .fq { max-height: 34%; overflow-y: auto; border-top: 1px solid var(--line); }

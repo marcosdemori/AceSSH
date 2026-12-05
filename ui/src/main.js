@@ -617,6 +617,14 @@ function humanSize(n) {
   return `${n.toFixed(n < 10 ? 1 : 0)} ${u[i]}`;
 }
 
+function humanDate(ts) {
+  if (!ts) return "";
+  const d = new Date(ts * 1000);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (v) => String(v).padStart(2, "0");
+  return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${String(d.getFullYear()).slice(-2)} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 function joinPath(dir, name) {
   return dir.endsWith("/") ? dir + name : `${dir}/${name}`;
 }
@@ -981,6 +989,44 @@ async function uploadItems(tab, items) {
 function buildFilesPanel(tab) {
   const el = document.createElement("div");
   el.className = "files";
+  const savedW = Number(localStorage.getItem("acessh_files_width") || 0);
+  if (savedW >= 260) el.style.width = `${savedW}px`;
+  const resizer = document.createElement("div");
+  resizer.className = "fresize";
+  resizer.title = "Arraste para redimensionar (duplo clique para restaurar)";
+  resizer.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || tab.ftp) return;
+    e.preventDefault();
+    resizer.setPointerCapture(e.pointerId);
+    resizer.classList.add("on");
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "col-resize";
+    const startX = e.clientX;
+    const startW = el.getBoundingClientRect().width;
+    const onMove = (ev) => {
+      const maxW = Math.max(480, Math.floor((tab.el.clientWidth || window.innerWidth) * 0.75));
+      const w = Math.max(260, Math.min(maxW, Math.round(startW + (startX - ev.clientX))));
+      el.style.width = `${w}px`;
+      localStorage.setItem("acessh_files_width", String(w));
+    };
+    const onUp = () => {
+      resizer.classList.remove("on");
+      document.body.style.userSelect = "";
+      document.body.style.cursor = "";
+      resizer.removeEventListener("pointermove", onMove);
+      resizer.removeEventListener("pointerup", onUp);
+      resizer.removeEventListener("pointercancel", onUp);
+      if (tab.fit) requestAnimationFrame(() => tab.fit.fit());
+    };
+    resizer.addEventListener("pointermove", onMove);
+    resizer.addEventListener("pointerup", onUp);
+    resizer.addEventListener("pointercancel", onUp);
+  });
+  resizer.addEventListener("dblclick", () => {
+    el.style.width = "";
+    localStorage.removeItem("acessh_files_width");
+    if (tab.fit) requestAnimationFrame(() => tab.fit.fit());
+  });
   const head = document.createElement("div");
   head.className = "fhead";
   const up = mkBtn("↑", "Pasta acima");
@@ -1007,6 +1053,26 @@ function buildFilesPanel(tab) {
   head.append(trBtn);
   const path = document.createElement("div");
   path.className = "fpath";
+  const filterRow = document.createElement("div");
+  filterRow.className = "ffilter";
+  const filterInput = document.createElement("input");
+  filterInput.type = "search";
+  filterInput.placeholder = "Filtrar nesta pasta…";
+  filterInput.addEventListener("input", () => {
+    tab.fileFilter = filterInput.value;
+    tab.lastCheckedIdx = -1;
+    renderFiles(tab);
+  });
+  filterInput.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && filterInput.value) {
+      e.stopPropagation();
+      filterInput.value = "";
+      tab.fileFilter = "";
+      tab.lastCheckedIdx = -1;
+      renderFiles(tab);
+    }
+  });
+  filterRow.appendChild(filterInput);
   const mkrow = document.createElement("div");
   mkrow.className = "fmk";
   const mkinput = document.createElement("input");
@@ -1026,8 +1092,39 @@ function buildFilesPanel(tab) {
   selDel.className = "danger";
   const selClr = mkBtn("×", "Limpar seleção");
   selBar.append(selAllChk, selInfo, selDl, selDel, selClr);
+  const colsBar = document.createElement("div");
+  colsBar.className = "fcols";
+  const mkCol = (key, label, cls) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = `fcol ${cls}`;
+    b.dataset.key = key;
+    b.dataset.label = label;
+    b.textContent = label;
+    b.addEventListener("click", () => {
+      if (tab.fileSort.by === key) {
+        tab.fileSort.dir = tab.fileSort.dir === "asc" ? "desc" : "asc";
+      } else {
+        tab.fileSort = { by: key, dir: key === "name" ? "asc" : "desc" };
+      }
+      tab.lastCheckedIdx = -1;
+      renderFiles(tab);
+    });
+    return b;
+  };
+  const colsLead = document.createElement("span");
+  colsLead.className = "fcols-lead";
+  const colName = mkCol("name", "Nome", "fcol-name");
+  const colDate = mkCol("modified", "Data", "fcol-date");
+  const colSize = mkCol("size", "Tamanho", "fcol-size");
+  const colsActs = document.createElement("span");
+  colsActs.className = "fcols-acts";
+  colsBar.append(colsLead, colName, colDate, colSize, colsActs);
+  const listWrap = document.createElement("div");
+  listWrap.className = "flist";
   const list = document.createElement("div");
-  list.className = "flist";
+  list.className = "flist-body";
+  listWrap.append(colsBar, list);
   const bar = document.createElement("div");
   bar.className = "fbar";
   bar.appendChild(document.createElement("div"));
@@ -1040,14 +1137,16 @@ function buildFilesPanel(tab) {
   const queue = document.createElement("div");
   queue.className = "fq";
   queue.style.display = "none";
-  el.append(head, path, mkrow, selBar, list, queue, bar, status, webFile);
+  el.append(resizer, head, path, filterRow, mkrow, selBar, listWrap, queue, bar, status, webFile);
   tab.selectedFiles = new Set();
   tab.lastCheckedIdx = -1;
-  tab.fp = { el, path, list, status, bar, queue, trBtn, selBar, selAllChk, selInfo, selDl, selDel };
+  tab.fileSort = { by: "name", dir: "asc" };
+  tab.fileFilter = "";
+  tab.fp = { el, path, filterInput, colsBar, list, status, bar, queue, trBtn, selBar, selAllChk, selInfo, selDl, selDel };
 
   selAllChk.addEventListener("change", () => {
     tab.selectedFiles.clear();
-    if (selAllChk.checked) for (const f of tab.entries) tab.selectedFiles.add(f.name);
+    if (selAllChk.checked) for (const f of visibleEntries(tab)) tab.selectedFiles.add(f.name);
     renderFiles(tab);
   });
   selClr.addEventListener("click", () => {
@@ -1560,9 +1659,17 @@ async function openFolderCompareModal(tab) {
       const info = el("div", "tr-info");
       const isDir = it.l?.is_dir || it.r?.is_dir;
       info.appendChild(el("div", "tr-name", (isDir ? "📁 " : "") + it.name));
-      const lSz = it.l ? (it.l.is_dir ? "pasta" : humanSize(it.l.size)) : "—";
-      const rSz = it.r ? (it.r.is_dir ? "pasta" : humanSize(it.r.size)) : "—";
-      info.appendChild(el("div", "tr-sub", `Local: ${lSz} · Servidor: ${rSz}`));
+      const fmtSide = (e) => {
+        if (!e) return "—";
+        const sz = e.is_dir ? "pasta" : humanSize(e.size);
+        const dt = humanDate(e.modified);
+        return dt ? `${sz} (${dt})` : sz;
+      };
+      let newer = "";
+      if (it.l?.modified && it.r?.modified && Math.abs(it.l.modified - it.r.modified) > 2) {
+        newer = it.l.modified > it.r.modified ? " · local mais novo" : " · servidor mais novo";
+      }
+      info.appendChild(el("div", "tr-sub", `Local: ${fmtSide(it.l)} · Servidor: ${fmtSide(it.r)}${newer}`));
 
       const acts = el("div", "tr-acts");
       if (it.l && it.r && !isDir) {
@@ -1614,12 +1721,49 @@ function updateSelBar(tab) {
   }
 }
 
+function visibleEntries(tab) {
+  const { by, dir } = tab.fileSort || { by: "name", dir: "asc" };
+  const q = (tab.fileFilter || "").trim().toLowerCase();
+  const base = q ? tab.entries.filter((e) => e.name.toLowerCase().includes(q)) : tab.entries;
+  const mul = dir === "asc" ? 1 : -1;
+  return [...base].sort((a, b) => {
+    if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
+    let cmp = 0;
+    if (by === "modified") {
+      cmp = (a.modified ?? 0) - (b.modified ?? 0);
+    } else if (by === "size") {
+      cmp = (a.size ?? 0) - (b.size ?? 0);
+    } else {
+      cmp = a.name.localeCompare(b.name, "pt-BR", { sensitivity: "base" });
+    }
+    if (cmp !== 0) return cmp * mul;
+    return a.name.localeCompare(b.name, "pt-BR", { sensitivity: "base" });
+  });
+}
+
 function renderFiles(tab) {
-  const { path, list } = tab.fp;
+  const { path, colsBar, list } = tab.fp;
   path.textContent = tab.cwd;
+  for (const b of colsBar.querySelectorAll(".fcol")) {
+    const active = b.dataset.key === tab.fileSort.by;
+    b.classList.toggle("on", active);
+    b.textContent = b.dataset.label + (active ? (tab.fileSort.dir === "asc" ? " ▲" : " ▼") : "");
+  }
   updateSelBar(tab);
   list.replaceChildren();
-  tab.entries.forEach((f, idx) => {
+  const shown = visibleEntries(tab);
+  if (!shown.length && tab.entries.length && (tab.fileFilter || "").trim()) {
+    const empty = document.createElement("div");
+    empty.className = "fempty";
+    empty.textContent = "Nenhum item corresponde ao filtro.";
+    list.appendChild(empty);
+    fstatus(tab, `0 de ${tab.entries.length} itens`);
+    return;
+  }
+  if ((tab.fileFilter || "").trim()) {
+    fstatus(tab, `${shown.length} de ${tab.entries.length} itens`);
+  }
+  shown.forEach((f, idx) => {
     const isSel = tab.selectedFiles.has(f.name);
     const row = document.createElement("div");
     row.className = "frow" + (isSel ? " sel" : "");
@@ -1630,11 +1774,11 @@ function renderFiles(tab) {
     chk.title = "Selecionar (Shift+clique para selecionar intervalo)";
     chk.addEventListener("click", (e) => {
       e.stopPropagation();
-      if (e.shiftKey && tab.lastCheckedIdx >= 0 && tab.lastCheckedIdx < tab.entries.length) {
+      if (e.shiftKey && tab.lastCheckedIdx >= 0 && tab.lastCheckedIdx < shown.length) {
         const [a, b] = [Math.min(tab.lastCheckedIdx, idx), Math.max(tab.lastCheckedIdx, idx)];
         for (let k = a; k <= b; k++) {
-          if (chk.checked) tab.selectedFiles.add(tab.entries[k].name);
-          else tab.selectedFiles.delete(tab.entries[k].name);
+          if (chk.checked) tab.selectedFiles.add(shown[k].name);
+          else tab.selectedFiles.delete(shown[k].name);
         }
       } else {
         if (chk.checked) tab.selectedFiles.add(f.name);
@@ -1643,9 +1787,13 @@ function renderFiles(tab) {
       tab.lastCheckedIdx = idx;
       renderFiles(tab);
     });
+    const ico = document.createElement("span");
+    ico.className = "fico" + (f.is_dir ? " dir" : " file");
+    ico.textContent = f.is_dir ? "📁" : "📄";
+    ico.setAttribute("aria-hidden", "true");
     const name = document.createElement("span"); // textContent: nomes vem do servidor
     name.className = "fname" + (f.is_dir ? " dir" : "");
-    name.textContent = (f.is_dir ? "📁 " : "") + f.name;
+    name.textContent = f.name;
     name.title = f.name;
     if (f.is_dir) name.addEventListener("click", () => { tab.selectedFiles.clear(); tab.lastCheckedIdx = -1; loadFiles(tab, joinPath(tab.cwd, f.name)); });
     else {
@@ -1653,10 +1801,16 @@ function renderFiles(tab) {
       name.title = `${f.name} — clique para abrir e editar`;
       name.addEventListener("click", () => openEditor(tab, f));
     }
+    const date = document.createElement("span");
+    date.className = "fdate";
+    date.textContent = humanDate(f.modified);
+    if (f.modified) date.title = new Date(f.modified * 1000).toLocaleString("pt-BR");
     const size = document.createElement("span");
     size.className = "fsize";
     size.textContent = f.is_dir ? "" : humanSize(f.size);
-    row.append(chk, name, size);
+    const acts = document.createElement("div");
+    acts.className = "facts";
+    row.append(chk, ico, name, date, size, acts);
 
     if (!f.is_dir) {
       const cmpBtn = mkBtn("⇄", "Comparar com arquivo local (Diff)");
@@ -1679,7 +1833,7 @@ function renderFiles(tab) {
             invoke("sftp_download", { id: tab.id, remote, local, transferId: job.tid }));
         } catch (e) { fstatus(tab, String(e), true); }
       });
-      row.append(cmpBtn, dl);
+      acts.append(cmpBtn, dl);
     }
 
     if (f.is_dir && isTauri) {
@@ -1693,7 +1847,7 @@ function renderFiles(tab) {
             invoke("sftp_download_dir", { id: tab.id, remote, localParent: dest, transferId: job.tid }));
         } catch (e) { fstatus(tab, String(e), true); }
       });
-      row.appendChild(dd);
+      acts.appendChild(dd);
     }
     const ren = mkBtn("✎", "Renomear");
     ren.addEventListener("click", () => {
@@ -1720,7 +1874,7 @@ function renderFiles(tab) {
       });
       input.addEventListener("blur", () => finish(false));
     });
-    row.appendChild(ren);
+    acts.appendChild(ren);
 
     const del = mkBtn("🗑", "Excluir");
     del.addEventListener("click", async () => {
@@ -1739,7 +1893,7 @@ function renderFiles(tab) {
         fstatus(tab, `Excluído: ${f.name}`);
       } catch (e) { fstatus(tab, String(e), true); }
     });
-    row.appendChild(del);
+    acts.appendChild(del);
     list.appendChild(row);
   });
 }
@@ -1749,10 +1903,15 @@ async function loadFiles(tab, path = null) {
   fstatus(tab, "Carregando…");
   try {
     const r = await invoke("sftp_list", { id: tab.id, path });
+    if (tab.cwd !== r.path) {
+      tab.fileFilter = "";
+      if (tab.fp.filterInput) tab.fp.filterInput.value = "";
+      tab.lastCheckedIdx = -1;
+    }
     tab.cwd = r.path;
     tab.entries = r.entries;
     renderFiles(tab);
-    fstatus(tab, `${r.entries.length} itens`);
+    if (!(tab.fileFilter || "").trim()) fstatus(tab, `${r.entries.length} itens`);
   } catch (e) { fstatus(tab, String(e), true); }
 }
 
