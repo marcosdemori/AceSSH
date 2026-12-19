@@ -1053,6 +1053,16 @@ function buildFilesPanel(tab) {
   head.append(trBtn);
   const path = document.createElement("div");
   path.className = "fpath";
+  const pathRow = document.createElement("div");
+  pathRow.className = "fpathrow";
+  const favStar = document.createElement("button");
+  favStar.type = "button";
+  favStar.className = "fstar";
+  favStar.addEventListener("click", () => toggleFavPath(tab));
+  pathRow.append(favStar, path);
+  const favBar = document.createElement("div");
+  favBar.className = "ffavs";
+  favBar.style.display = "none";
   const filterRow = document.createElement("div");
   filterRow.className = "ffilter";
   const filterInput = document.createElement("input");
@@ -1137,12 +1147,12 @@ function buildFilesPanel(tab) {
   const queue = document.createElement("div");
   queue.className = "fq";
   queue.style.display = "none";
-  el.append(resizer, head, path, filterRow, mkrow, selBar, listWrap, queue, bar, status, webFile);
+  el.append(resizer, head, pathRow, favBar, filterRow, mkrow, selBar, listWrap, queue, bar, status, webFile);
   tab.selectedFiles = new Set();
   tab.lastCheckedIdx = -1;
   tab.fileSort = { by: "name", dir: "asc" };
   tab.fileFilter = "";
-  tab.fp = { el, path, filterInput, colsBar, list, status, bar, queue, trBtn, selBar, selAllChk, selInfo, selDl, selDel };
+  tab.fp = { el, path, favStar, favBar, filterInput, colsBar, list, status, bar, queue, trBtn, selBar, selAllChk, selInfo, selDl, selDel };
 
   selAllChk.addEventListener("change", () => {
     tab.selectedFiles.clear();
@@ -1741,9 +1751,55 @@ function visibleEntries(tab) {
   });
 }
 
+// Caminhos favoritos: guardados por servidor nas preferencias (banco SQLite).
+function favKey(tab) { return `pathfavs:${(tab.host && tab.host.name) || tab.title || ""}`; }
+function getFavPaths(tab) {
+  try {
+    const v = JSON.parse(getPref(favKey(tab), "[]"));
+    return Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
+  } catch { return []; }
+}
+function setFavPaths(tab, list) { setPref(favKey(tab), list.length ? JSON.stringify(list) : null); }
+function toggleFavPath(tab) {
+  if (!tab.cwd) return;
+  const list = getFavPaths(tab);
+  setFavPaths(tab, list.includes(tab.cwd) ? list.filter((p) => p !== tab.cwd) : [...list, tab.cwd]);
+  renderFavPaths(tab);
+}
+function renderFavPaths(tab) {
+  const { favStar, favBar } = tab.fp;
+  const list = getFavPaths(tab);
+  const on = !!tab.cwd && list.includes(tab.cwd);
+  favStar.textContent = on ? "★" : "☆";
+  favStar.classList.toggle("on", on);
+  favStar.title = on ? "Remover esta pasta dos favoritos" : "Adicionar esta pasta aos favoritos";
+  favBar.replaceChildren();
+  favBar.style.display = list.length ? "flex" : "none";
+  for (const p of list) {
+    const chip = document.createElement("span");
+    chip.className = "ffav" + (p === tab.cwd ? " on" : "");
+    chip.title = p;
+    const go = document.createElement("button");
+    go.type = "button";
+    go.className = "ffav-go";
+    const base = p === "/" ? "/" : p.replace(/\/+$/, "").split("/").pop();
+    go.textContent = base || p;
+    go.addEventListener("click", () => { tab.selectedFiles.clear(); tab.lastCheckedIdx = -1; loadFiles(tab, p); });
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.className = "ffav-rm";
+    rm.textContent = "×";
+    rm.title = "Remover dos favoritos";
+    rm.addEventListener("click", () => { setFavPaths(tab, getFavPaths(tab).filter((x) => x !== p)); renderFavPaths(tab); });
+    chip.append(go, rm);
+    favBar.appendChild(chip);
+  }
+}
+
 function renderFiles(tab) {
   const { path, colsBar, list } = tab.fp;
   path.textContent = tab.cwd;
+  renderFavPaths(tab);
   for (const b of colsBar.querySelectorAll(".fcol")) {
     const active = b.dataset.key === tab.fileSort.by;
     b.classList.toggle("on", active);

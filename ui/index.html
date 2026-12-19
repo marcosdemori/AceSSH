@@ -153,6 +153,16 @@
       .fwarn { margin: 8px 8px 0; padding: 6px 8px; border-radius: 6px; background: #422006; color: #fcd34d; font-size: 12px; }
       .fhead { display: flex; gap: 6px; padding: 8px; flex-wrap: wrap; }
       .fpath { padding: 0 10px 6px; color: var(--muted); word-break: break-all; font-family: Consolas, monospace; font-size: 12px; }
+      .fpathrow { display: flex; align-items: flex-start; gap: 4px; padding: 0 10px 6px 6px; }
+      .fpathrow .fpath { padding: 0; flex: 1; min-width: 0; line-height: 22px; }
+      .fstar { background: none; border: 0; padding: 0 4px; font-size: 16px; line-height: 22px; color: var(--muted); cursor: pointer; }
+      .fstar:hover, .fstar.on { color: #f5c542; }
+      .ffavs { display: flex; flex-wrap: wrap; gap: 4px; padding: 0 8px 6px; }
+      .ffav { display: inline-flex; align-items: center; border: 1px solid var(--border, #2a3340); border-radius: 12px; max-width: 160px; }
+      .ffav.on { border-color: #f5c542; }
+      .ffav button { background: none; border: 0; color: inherit; cursor: pointer; padding: 1px 6px; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .ffav .ffav-rm { padding: 1px 6px 1px 0; color: var(--muted); }
+      .ffav .ffav-rm:hover { color: #f55; }
       .ffilter { padding: 0 8px 6px; }
       .ffilter input { width: 100%; }
       .fempty { padding: 14px 10px; color: var(--muted); font-size: 12px; text-align: center; }

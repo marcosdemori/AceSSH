@@ -64,6 +64,8 @@
 - Painel integrado à sessão: listar, navegar, criar pasta, renomear, excluir (pastas com todo o conteúdo, com confirmação).
 - Envio e download de arquivos e **pastas inteiras**, com **fila**, progresso, **Substituir todos** em envios múltiplos e **cancelamento**.
 - Janela **Transferências** com abas (*Todos*, *Em andamento*, *Sucesso*, *Erro*), erro completo, **Pausar/Retomar fila**, **Cancelar pendentes**, **Tentar de novo** e **toasts** flutuantes com saída automática.
+- **Colunas Nome, Data e Tamanho** com ordenação por clique, **filtro** por nome na pasta atual e painel redimensionável (arraste a borda; duplo clique restaura).
+- **Caminhos favoritos**: a estrela (☆/★) ao lado do caminho marca a pasta atual; os favoritos aparecem como atalhos abaixo do caminho (clique para ir, **×** para remover), separados por servidor.
 - Arrastar e soltar arquivos ou pastas para a aba.
 - **Editor de texto remoto** (até 2 MB, UTF-8): salva de volta ao servidor e recusa sobrescrever se o arquivo mudou por fora.
 - **Comparador de arquivos (Diff Local ↔ Remoto)** linha a linha (no painel de arquivos e no editor) e **Comparar pasta** atual com pasta local (no desktop) para enviar apenas itens novos ou diferentes.
@@ -222,7 +224,7 @@ Tudo fica num banco **SQLite** (`acessh.db`), embutido no próprio AceSSH: não 
 | `snippets` | Snippets |
 | `known_hosts` | Impressões digitais confiáveis dos servidores (veja **Exibir → Servidores conhecidos**) |
 | `favorites`, `recents` | Favoritos e conexões recentes da tela inicial |
-| `prefs` | Preferências da interface (tema, fonte, grupos recolhidos, abas a reabrir, reconexão) |
+| `prefs` | Preferências da interface (tema, fonte, grupos recolhidos, abas a reabrir, reconexão, caminhos favoritos por servidor) |
 
 No servidor web, cada conta tem seu `acessh.db` em `ACESSH_DATA/users/<nome>` (o modo de token único usa
 `ACESSH_DATA/acessh.db`), e as contas ficam em `ACESSH_DATA/server.db`.
