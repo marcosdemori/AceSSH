@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "acessh-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "argon2",
  "jiff 1.0.3",
@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "acessh-desktop"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "acessh-core",
  "keyring",
@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "acessh-server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "acessh-core",
  "argon2",

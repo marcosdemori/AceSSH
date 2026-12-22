@@ -10,9 +10,29 @@
   Terminal, gerenciador de servidores e editor de arquivos remotos em um só aplicativo.
 </p>
 
+<p align="center">
+  <a href="https://github.com/marcosdemori/AceSSH/releases/latest"><b>Baixar para Windows</b></a> ·
+  <a href="#desenvolvimento">Compilar</a> ·
+  <a href="CHANGELOG.md">Novidades</a> ·
+  <a href="LICENSE">Licença MIT</a>
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/split.png" alt="Quatro terminais em painéis divididos" width="900" />
+</p>
+
+| Servidores | Arquivos (SFTP) |
+| --- | --- |
+| ![Tela inicial com grupos e servidores](assets/screenshots/home.png) | ![Terminal com o painel de arquivos](assets/screenshots/files.png) |
+
+<sub>Telas com dados fictícios.</sub>
+
+> **English:** AceSSH is an open-source SSH, SFTP and FTP/FTPS client for Windows and the browser, written in Rust
+> (Tauri + xterm.js). The interface and documentation are currently in Brazilian Portuguese only.
+
 ---
 
-> **Status: versão 0.3.0 (inicial).** O código compila e as partes principais foram exercitadas,
+> **Status: versão 0.4.0 (inicial).** O código compila e as partes principais foram exercitadas,
 > mas o projeto é novo e **não passou por testes amplos em servidores variados**. Veja
 > [Limitações conhecidas](#limitações-conhecidas) antes de usar em produção.
 
@@ -346,8 +366,7 @@ mais testes (interface e integração) e validação em macOS e Linux.
 
 ## Contribuindo
 
-Contribuições são bem-vindas: abra uma *issue* descrevendo o problema ou a ideia antes de enviar um *pull request*.
-Para mudanças de código, rode `cargo test --workspace` e `cargo check --workspace`, e descreva como testou.
+Contribuições são bem-vindas: veja [CONTRIBUTING.md](CONTRIBUTING.md). Para vulnerabilidades, veja [SECURITY.md](SECURITY.md).
 
 ## Licença
 
