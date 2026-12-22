@@ -11,15 +11,17 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{oneshot, Mutex};
 
-use crate::hosts::{self, SavedHost};
-use crate::store::{KnownHost, Migration, Recent, Store};
+use crate::hosts::SavedHost;
+use crate::store::{KnownHost, Migration, Recent, Store, VaultStatus};
 use crate::logsink::LogSink;
 use crate::snippets::Snippet;
 use crate::files::Files;
+use crate::forward::ForwardKind;
 use crate::ftp::{ConnectError, FtpClient, FtpConfig};
 use crate::sftp::{FileEntry, Sftp, TextFile};
 use crate::ssh::{
     Asks, HostKeyAsk, HostKeyPolicy, HostKeyPrompt, KbdAsk, KbdPrompt, PassphraseAsk, ShellEvent, ShellWriter, SshSession,
+    Forwarding,
 };
 use crate::{Auth, HostConfig};
 
@@ -78,9 +80,12 @@ pub struct JumpArgs {
 #[derive(Serialize, Clone)]
 pub struct TunnelInfo {
     pub id: u32,
-    pub local_port: u16,
-    pub remote_host: String,
-    pub remote_port: u16,
+    pub kind: ForwardKind,
+    /// Porta aberta: neste computador (local/dinamico) ou no servidor (remoto).
+    pub bind_port: u16,
+    /// Destino (vazio no dinamico).
+    pub target_host: String,
+    pub target_port: u16,
 }
 
 #[derive(Deserialize)]
@@ -160,7 +165,10 @@ pub struct Listing {
 
 #[derive(Serialize)]
 pub struct ImportSummary {
+    pub format: &'static str,
     pub imported: usize,
+    /// Impressoes digitais novas vindas de um `known_hosts`.
+    pub fingerprints: usize,
     pub skipped: usize,
     pub hosts: Vec<SavedHost>,
 }
@@ -180,7 +188,7 @@ pub struct Engine {
     pass_prompts: std::sync::Mutex<HashMap<u32, oneshot::Sender<Option<String>>>>,
     kbd_prompts: std::sync::Mutex<HashMap<u32, oneshot::Sender<Option<Vec<String>>>>>,
     /// Tuneis de porta por sessao.
-    tunnels: std::sync::Mutex<HashMap<u32, Vec<(TunnelInfo, tokio::task::JoinHandle<()>)>>>,
+    tunnels: std::sync::Mutex<HashMap<u32, Vec<(TunnelInfo, Forwarding)>>>,
     next_tunnel: AtomicU32,
     /// Registro de sessao em arquivo, por sessao.
     logs: std::sync::Mutex<HashMap<u32, LogSink>>,
@@ -231,6 +239,27 @@ impl Engine {
         }))
     }
 
+    // ---------- cofre com senha mestra ----------
+    pub fn vault_status(&self) -> VaultStatus {
+        self.store.vault_status()
+    }
+
+    pub fn vault_unlock(&self, password: &str) -> Result<(), String> {
+        self.store.unlock(password)
+    }
+
+    pub fn vault_enable(&self, password: &str) -> Result<(), String> {
+        self.store.enable_vault(password)
+    }
+
+    pub fn vault_disable(&self, password: &str) -> Result<(), String> {
+        self.store.disable_vault(password)
+    }
+
+    pub fn vault_change(&self, old: &str, new: &str) -> Result<(), String> {
+        self.store.change_vault_password(old, new)
+    }
+
     // ---------- servidores salvos ----------
     pub fn list_hosts(&self) -> Result<Vec<SavedHost>, String> {
         self.store.list_hosts()
@@ -247,17 +276,29 @@ impl Engine {
     }
 
     /// Importa de: backup JSON do AceSSH, exportacao do MobaXterm ou `~/.ssh/config`.
-    pub fn import_mobaxterm(&self, text: &str) -> Result<ImportSummary, String> {
-        let parsed = match serde_json::from_str::<Vec<SavedHost>>(text.trim_start_matches('\u{feff}')) {
-            Ok(hosts) => hosts::ImportResult { hosts, skipped: 0 },
-            Err(_) => {
-                let m = hosts::parse_mobaxterm(text);
-                if m.hosts.is_empty() { hosts::parse_ssh_config(text) } else { m }
-            }
-        };
-        let imported = parsed.hosts.len();
+    /// Importa servidores (ou impressoes digitais) de qualquer formato conhecido.
+    pub fn import_file(&self, text: &str) -> Result<ImportSummary, String> {
+        let mut parsed = crate::import::parse(text)?;
+        // Backup do AceSSH atualiza pelo nome; de outros programas, nunca troca um servidor diferente.
+        if parsed.format != "JSON do AceSSH" {
+            crate::import::keep_existing(&mut parsed.hosts, &self.store.list_hosts()?);
+        }
         self.store.upsert_hosts(&parsed.hosts)?;
-        Ok(ImportSummary { imported, skipped: parsed.skipped, hosts: self.store.list_hosts()? })
+        // Impressao ja confirmada pelo usuario nunca e substituida por uma importada.
+        let mut trusted = 0;
+        for (id, fingerprint) in &parsed.fingerprints {
+            if self.store.known_fingerprint(id)?.is_none() {
+                self.store.remember_fingerprint(id, fingerprint)?;
+                trusted += 1;
+            }
+        }
+        Ok(ImportSummary {
+            format: parsed.format,
+            imported: parsed.hosts.len(),
+            fingerprints: trusted,
+            skipped: parsed.skipped,
+            hosts: self.store.list_hosts()?,
+        })
     }
 
     // ---------- SSH ----------
@@ -481,28 +522,32 @@ impl Engine {
     pub async fn tunnel_start(
         &self,
         id: u32,
-        local_port: u16,
-        remote_host: String,
-        remote_port: u16,
+        kind: ForwardKind,
+        bind_port: u16,
+        target_host: String,
+        target_port: u16,
     ) -> Result<TunnelInfo, String> {
-        if local_port == 0 || remote_port == 0 || remote_host.trim().is_empty() {
-            return Err("informe porta local, host e porta de destino".into());
+        let dynamic = kind == ForwardKind::Dynamic;
+        let target_host = if dynamic { String::new() } else { target_host.trim().to_string() };
+        let target_port = if dynamic { 0 } else { target_port };
+        if !dynamic && (target_host.is_empty() || target_port == 0) {
+            return Err("informe o host e a porta de destino".into());
         }
-        let task = {
-            let conns = self.conns.lock().await;
-            let conn = conns.get(&id).ok_or("sessao inexistente")?;
-            conn.session
-                .start_local_forward(local_port, remote_host.trim().to_string(), remote_port)
-                .await
-                .map_err(s)?
-        };
+        // No remoto, 0 pede ao servidor que escolha a porta.
+        if bind_port == 0 && kind != ForwardKind::Remote {
+            return Err("informe a porta a abrir neste computador".into());
+        }
+        // Solta a lista antes de esperar o servidor: senao todos os terminais param junto.
+        let session = self.conns.lock().await.get(&id).ok_or("sessao inexistente")?.session.clone();
+        let forwarding = session.forward(kind, bind_port, &target_host, target_port).await.map_err(s)?;
         let info = TunnelInfo {
             id: self.next_tunnel.fetch_add(1, Ordering::Relaxed) + 1,
-            local_port,
-            remote_host: remote_host.trim().to_string(),
-            remote_port,
+            kind,
+            bind_port: forwarding.bind_port,
+            target_host,
+            target_port,
         };
-        self.tunnels.lock().unwrap().entry(id).or_default().push((info.clone(), task));
+        self.tunnels.lock().unwrap().entry(id).or_default().push((info.clone(), forwarding));
         Ok(info)
     }
 
@@ -515,16 +560,14 @@ impl Engine {
             .unwrap_or_default()
     }
 
-    pub fn tunnel_stop(&self, id: u32, tunnel_id: u32) {
-        if let Some(list) = self.tunnels.lock().unwrap().get_mut(&id) {
-            list.retain(|(info, task)| {
-                if info.id == tunnel_id {
-                    task.abort();
-                    false
-                } else {
-                    true
-                }
-            });
+    pub async fn tunnel_stop(&self, id: u32, tunnel_id: u32) {
+        // Tira da lista antes de esperar: o lock nao atravessa o await.
+        let found = self.tunnels.lock().unwrap().get_mut(&id).and_then(|list| {
+            let i = list.iter().position(|(info, _)| info.id == tunnel_id)?;
+            Some(list.remove(i).1)
+        });
+        if let Some(f) = found {
+            f.stop().await;
         }
     }
 
@@ -627,10 +670,9 @@ impl Engine {
     pub async fn close(&self, id: u32) {
         self.logs.lock().unwrap().remove(&id);
         self.metrics_prev.lock().unwrap().remove(&id);
-        if let Some(list) = self.tunnels.lock().unwrap().remove(&id) {
-            for (_, task) in list {
-                task.abort();
-            }
+        let tunnels = self.tunnels.lock().unwrap().remove(&id);
+        for (_, forwarding) in tunnels.into_iter().flatten() {
+            forwarding.stop().await;
         }
         self.sftps.lock().await.remove(&id);
         let ftp = self.ftps.lock().await.remove(&id);
@@ -852,6 +894,10 @@ impl Engine {
         }
     }
 
+    pub async fn sftp_chmod(&self, id: u32, path: &str, mode: u32) -> Result<(), String> {
+        self.sftp(id).await?.chmod(path, mode).await.map_err(s)
+    }
+
     pub async fn sftp_rename(&self, id: u32, dir: &str, from: &str, to: &str) -> Result<(), String> {
         self.sftp(id)
             .await?
@@ -1050,6 +1096,8 @@ fn parse_metrics(raw: &str, prev: Option<&MetricPrev>, now: Instant) -> (ServerM
     let uptime = uptime_raw
         .strip_prefix("up ")
         .unwrap_or(&uptime_raw)
+        .replace(" weeks", "sem")
+        .replace(" week", "sem")
         .replace(" days", "d")
         .replace(" day", "d")
         .replace(" hours", "h")

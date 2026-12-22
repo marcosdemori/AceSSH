@@ -6,6 +6,9 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
 import "@xterm/xterm/css/xterm.css";
+import { initShell } from "./shell.js";
+import { parseQuick, popMenu, groupCards } from "./home.js";
+import { toggleDual, loadLocal, permissionsDialog } from "./dual.js";
 
 const $ = (id) => document.getElementById(id);
 const form = $("connect");
@@ -21,6 +24,14 @@ function decodeB64(str) {
   return out;
 }
 
+// Arquivos de texto de outros programas: o Registro do Windows exporta em UTF-16.
+function decodeText(bytes) {
+  const utf16 = bytes[0] === 0xff && bytes[1] === 0xfe ? "utf-16le" : bytes[0] === 0xfe && bytes[1] === 0xff ? "utf-16be" : null;
+  if (utf16) return new TextDecoder(utf16).decode(bytes);
+  try { return new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
+  catch { return new TextDecoder("windows-1252").decode(bytes); }
+}
+
 // Terminais locais usam comandos "local_*"; sessoes SSH, "ssh_*".
 const sendTo = (t, bytes) => invoke(t.local ? "local_write" : "ssh_write", { id: t.id, data: bytes });
 
@@ -33,6 +44,8 @@ function setPref(k, v) {
   if (value === null) delete prefs[k]; else prefs[k] = value;
   invoke("pref_set", { key: k, value }).catch((e) => statusNote(`Preferência não salva: ${e}`));
 }
+// Nome vindo do servidor que pode ser juntado a uma pasta local sem sair dela.
+const safeLocalName = (n) => !!n && n !== "." && n !== ".." && !/[\\/:\0]/.test(n);
 const parseList = (text) => { try { const v = JSON.parse(text || "[]"); return Array.isArray(v) ? v : []; } catch { return []; } };
 
 let collapsedGroups = new Set(); // grupos recolhidos na barra lateral
@@ -136,7 +149,6 @@ function renderList() {
       ? "Nenhum servidor encontrado."
       : "Nenhum servidor salvo. Use Novo ou Importar.";
     ul.appendChild(li);
-    return;
   }
   const addHost = (h) => {
     const li = document.createElement("li"); // textContent: nomes vem de arquivo importado
@@ -538,11 +550,12 @@ $("file").addEventListener("change", async (ev) => {
   ev.target.value = "";
   if (!file) return;
   try {
-    const text = await file.text();
-    const r = await invoke("import_mobaxterm", { text });
+    const text = decodeText(new Uint8Array(await file.arrayBuffer()));
+    const r = await invoke("import_file", { text });
     hosts = r.hosts;
     renderList();
-    msg(`Importados: ${r.imported}. Ignorados: ${r.skipped}.`);
+    const what = r.format === "known_hosts" ? `Impressões digitais novas: ${r.fingerprints}` : `Importados: ${r.imported}`;
+    msg(`${r.format} — ${what}. Ignorados: ${r.skipped}.`);
   } catch (e) { msg(String(e), true); }
 });
 
@@ -551,18 +564,11 @@ const tabs = [];              // ordem das abas
 const tabsById = new Map();   // id da sessao -> aba
 const pending = new Map();    // id -> saidas que chegaram antes da aba ter id
 let activeTab = null;         // null = formulario
+let shell = null;             // moldura (trilho, barra da sessao, paleta): ver shell.js
 
 function renderTabs() {
   tabsEl.style.display = tabs.length ? "flex" : "none";
   tabsEl.replaceChildren();
-  const hb = document.createElement("button");
-  hb.id = "homebtn";
-  hb.type = "button";
-  hb.textContent = "Início";
-  hb.title = "Voltar para a tela inicial sem fechar as sessões";
-  if (!activeTab) hb.className = "active";
-  hb.addEventListener("click", () => activate(null));
-  tabsEl.appendChild(hb);
   for (const t of tabs) {
     const el = document.createElement("div");
     el.className = "tab" + (t === activeTab ? " active" : "") + (t.closed ? " closed" : "");
@@ -573,7 +579,9 @@ function renderTabs() {
     x.textContent = "×";
     x.title = "Fechar aba";
     x.addEventListener("click", (e) => { e.stopPropagation(); closeTab(t); });
-    el.append(label, x);
+    const dot = document.createElement("i");
+    dot.className = "state" + (t.closed ? " off" : "");
+    el.append(dot, label, x);
     el.addEventListener("click", () => activate(t));
     tabsEl.appendChild(el);
   }
@@ -585,30 +593,19 @@ function renderTabs() {
   plus.addEventListener("click", newConnection);
   tabsEl.appendChild(plus);
   updateStatus();
-  if (activeTab && !activeTab.closed && !activeTab.local && !activeTab.ftp) {
-    const fb = document.createElement("button");
-    fb.id = "filesbtn";
-    fb.type = "button";
-    fb.textContent = activeTab.filesOpen ? "Ocultar arquivos" : "Arquivos (SFTP)";
-    fb.addEventListener("click", () => toggleFiles(activeTab));
-    const mb = document.createElement("button");
-    mb.id = "monbtn";
-    mb.type = "button";
-    mb.className = activeTab.monOpen ? "on" : "";
-    mb.textContent = activeTab.monOpen ? "Ocultar monitor" : "Monitoramento";
-    mb.addEventListener("click", () => toggleMonitor(activeTab));
-    tabsEl.append(fb, mb);
-  } else if (activeTab && activeTab.closed && activeTab.host && !activeTab.local && !activeTab.reconnecting) {
-    const rb = document.createElement("button");
-    rb.id = "reconnbtn";
-    rb.type = "button";
-    rb.textContent = "Reconectar";
-    rb.addEventListener("click", () => manualReconnectTab(activeTab));
-    tabsEl.appendChild(rb);
-  }
 }
 
 // ---------- painel de arquivos (SFTP) ----------
+// O que o lado local (dual.js) usa daqui. Getters porque as funcoes vem mais abaixo.
+const dualApp = { safeLocalName,
+  invoke, humanSize, humanDate, joinPath,
+  status: (...a) => fstatus(...a),
+  confirm: (...a) => confirmDialog(...a),
+  loadFiles: (...a) => loadFiles(...a),
+  renderFiles: (...a) => renderFiles(...a),
+  uploadItems: (...a) => uploadItems(...a),
+  enqueue: (...a) => enqueue(...a),
+};
 function humanSize(n) {
   if (n < 1024) return `${n} B`;
   const u = ["KB", "MB", "GB", "TB"];
@@ -876,6 +873,7 @@ async function pump(tab) {
   }
   tab.pumping = false;
   if (any && tab.cwd) await loadFiles(tab, tab.cwd);
+  if (any && tab.dual) await loadLocal(tab, dualApp, tab.local_.path);
 }
 
 function dropJob(tab, job) {
@@ -892,7 +890,7 @@ function cancelJob(tab, job) {
 }
 
 function renderQueue(tab) {
-  if (homeReady && !activeTab) { renderStats(); renderLive(); }
+  if (homeReady && !activeTab) renderLive();
   if (refreshTransfersModal) refreshTransfersModal();
   if (tab.fp.trBtn) {
     const mine = transferLog.filter((j) => j.tab === tab);
@@ -1048,6 +1046,14 @@ function buildFilesPanel(tab) {
     head.append(upDir, cmpDir);
   }
   head.append(mk);
+  if (isTauri) {
+    const dual = mkBtn("Dois painéis", "Mostrar este computador ao lado do servidor");
+    dual.addEventListener("click", () => {
+      toggleDual(tab, dualApp);
+      dual.classList.toggle("on", tab.dual);
+    });
+    head.append(dual);
+  }
   const trBtn = mkBtn("Transferências", "Ver transferências em andamento, concluídas e com erro");
   trBtn.addEventListener("click", () => openTransfersModal(tab));
   head.append(trBtn);
@@ -1186,6 +1192,7 @@ function buildFilesPanel(tab) {
       const sep = dest.includes("\\") ? "\\" : "/";
       for (const f of picked) {
         const remote = joinPath(tab.cwd, f.name);
+        if (!safeLocalName(f.name)) { fstatus(tab, `Nome recusado (sairia da pasta escolhida): ${f.name}`, true); continue; }
         if (f.is_dir) {
           enqueue(tab, f.name, `\u2B07 ${f.name}/`, (job) =>
             invoke("sftp_download_dir", { id: tab.id, remote, localParent: dest, transferId: job.tid }));
@@ -1932,6 +1939,18 @@ function renderFiles(tab) {
     });
     acts.appendChild(ren);
 
+    const perm = mkBtn("⚙", "Permissões (chmod)");
+    perm.addEventListener("click", async () => {
+      const mode = await permissionsDialog(f.name, f.mode);
+      if (mode === null) return;
+      try {
+        await invoke("sftp_chmod", { id: tab.id, path: joinPath(tab.cwd, f.name), mode });
+        await loadFiles(tab, tab.cwd);
+        fstatus(tab, `Permissões de ${f.name}: ${mode.toString(8).padStart(3, "0")}`);
+      } catch (e) { fstatus(tab, String(e), true); }
+    });
+    acts.appendChild(perm);
+
     const del = mkBtn("🗑", "Excluir");
     del.addEventListener("click", async () => {
       const ok = await confirmDialog(
@@ -1973,39 +1992,93 @@ async function loadFiles(tab, path = null) {
 
 function toggleFiles(tab) {
   if (tab.ftp) return; // aba FTP e so o painel de arquivos
+  if (tab.filesOpen && tab.dual) { toggleDual(tab, dualApp); tab.fp.el.querySelector("button.on")?.classList.remove("on"); }
   tab.filesOpen = !tab.filesOpen;
   tab.fp.el.style.display = tab.filesOpen ? "flex" : "none";
+  // Num quarto da tela os arquivos nao cabem: o painel e maximizado.
+  if (tab.filesOpen && grouped() && !zoomed && tab === activeTab) { zoomed = true; layoutPanes(); fitShown(); }
   renderTabs();
   requestAnimationFrame(() => tab.fit.fit());
   if (tab.filesOpen && !tab.cwd) loadFiles(tab, null);
 }
 
-let splitTab = null; // aba mostrada ao lado da ativa (divisao de tela)
+// Paineis lado a lado: ate quatro sessoes mostradas juntas. O grupo continua guardado
+// quando se olha outra aba; clicar numa aba do grupo mostra os paineis de novo.
+const MAX_PANES = 4;
+let group = [];
+let zoomed = false; // um painel do grupo ocupando tudo
+const grouped = () => group.includes(activeTab);
+const shownTabs = () => (grouped() && !zoomed ? group : activeTab ? [activeTab] : []);
+
+function toggleZoom(tab) {
+  zoomed = !(zoomed && tab === activeTab);
+  activate(tab);
+}
+
+// Tira a sessao da grade; ela continua aberta na sua aba.
+function removePane(tab) {
+  group = group.filter((t) => t !== tab);
+  if (group.length < 2) group = [];
+  zoomed = false;
+  persistLayout();
+  activate(activeTab === tab ? group[0] || tab : activeTab);
+}
+
+function layoutPanes() {
+  const shown = shownTabs();
+  for (const t of tabs) {
+    const slot = shown.indexOf(t);
+    t.el.style.display = slot < 0 ? "none" : "flex";
+    t.el.classList.remove("p2", "p3", "p4", "s0", "s1", "s2", "s3", "focus", "grouped");
+    if (slot >= 0 && grouped()) {
+      t.el.classList.add("grouped");
+      t.head.title.textContent = t.title;
+      t.head.zoom.textContent = zoomed ? "❐" : "□";
+      t.head.zoom.title = zoomed ? "Voltar à grade" : "Maximizar este painel";
+    }
+    if (slot >= 0 && shown.length > 1) {
+      t.el.classList.add(`p${shown.length}`, `s${slot}`);
+      t.el.classList.toggle("focus", t === activeTab);
+    }
+  }
+}
+
+const fitShown = () => { for (const t of shownTabs()) t.fit.fit(); };
 
 function activate(tab) {
-  if (tab && tab === splitTab) splitTab = activeTab && activeTab !== tab ? activeTab : null; // troca de lado
-  if (!tab || !tabs.includes(splitTab)) splitTab = null;
   activeTab = tab;
-  for (const t of tabs) {
-    const show = t === tab || (tab && t === splitTab);
-    t.el.style.display = show ? "flex" : "none";
-    t.el.classList.toggle("left", !!splitTab && t === tab);
-    t.el.classList.toggle("right", !!splitTab && t === splitTab);
-  }
+  layoutPanes();
   $("home").style.display = tab ? "none" : ""; // o CSS escolhe grid ou coluna conforme a largura
   renderTabs();
   if (tab) {
-    tab.fit.fit();
-    if (splitTab) splitTab.fit.fit();
+    fitShown();
     tab.term.focus();
   }
 }
 
-function toggleSplit() {
-  if (splitTab) { splitTab = null; return activate(activeTab); }
-  const others = tabs.filter((t) => t !== activeTab && !t.closed);
-  if (!activeTab || !others.length) return statusNote("Abra outra sessão para dividir a tela.");
-  splitTab = others[0];
+// Guardado pelos nomes dos servidores, so quando o usuario muda o arranjo: assim uma
+// reabertura parcial (sessao que pede senha) nao apaga o que estava salvo.
+function persistLayout() {
+  const names = group.filter((t) => t.host && !t.local).map((t) => t.host.name);
+  setPref("layout", names.length > 1 ? JSON.stringify(names) : null);
+}
+
+function addPane() {
+  if (!activeTab) return statusNote("Abra uma sessão para dividir a tela.");
+  const base = group.includes(activeTab) ? group : [activeTab];
+  if (base.length >= MAX_PANES) return statusNote(`No máximo ${MAX_PANES} painéis.`);
+  const next = tabs.find((t) => !base.includes(t) && !t.closed);
+  if (!next) return statusNote("Abra outra sessão para dividir a tela.");
+  group = [...base, next];
+  zoomed = false;
+  persistLayout();
+  activate(activeTab);
+}
+
+function unsplit() {
+  group = [];
+  zoomed = false;
+  persistLayout();
   activate(activeTab);
 }
 
@@ -2020,7 +2093,26 @@ function createTab(title) {
   box.className = "termbox";
   col.append(monEl, box);
   el.appendChild(col);
+  // Cabecalho do painel: so aparece quando a tela esta dividida.
+  const head = document.createElement("div");
+  head.className = "pane-head";
+  const headTitle = document.createElement("span");
+  headTitle.className = "pane-title";
+  const headBtn = (text, label) => Object.assign(document.createElement("button"), { type: "button", textContent: text, title: label, ariaLabel: label });
+  const zoomBtn = headBtn("□", "Maximizar este painel");
+  const dropBtn = headBtn("×", "Tirar da grade (a sessão continua aberta)");
+  head.append(headTitle, zoomBtn, dropBtn);
+  el.appendChild(head);
   termsEl.appendChild(el);
+  // Uso do painel de arquivos tambem conta contra a inatividade.
+  for (const ev of ["pointerdown", "keydown", "wheel"]) el.addEventListener(ev, () => { tab.lastActivity = Date.now(); }, { capture: true, passive: true });
+  // Clicar num painel passa o foco (e a barra da sessao) para ele.
+  el.addEventListener("focusin", () => {
+    if (activeTab === tab || !shownTabs().includes(tab)) return;
+    activeTab = tab;
+    layoutPanes();
+    renderTabs();
+  });
   const term = new Terminal({
     cursorBlink: true,
     fontFamily: "Consolas, monospace",
@@ -2031,7 +2123,9 @@ function createTab(title) {
   term.loadAddon(fit);
   const search = new SearchAddon();
   term.loadAddon(search);
-  const tab = { id: null, title, el, monEl, term, fit, search, queue: [], pumping: false, closed: false, idleClosed: false, lastActivity: Date.now(), filesOpen: false, monOpen: false, monPaused: false, metrics: null, history: { cpu: [], mem: [], rx: [], tx: [] }, cwd: null, entries: [], fp: null };
+  const tab = { id: null, title, el, head: { title: headTitle, zoom: zoomBtn }, monEl, term, fit, search, queue: [], pumping: false, closed: false, idleClosed: false, lastActivity: Date.now(), filesOpen: false, monOpen: false, monPaused: false, metrics: null, history: { cpu: [], mem: [], rx: [], tx: [] }, cwd: null, entries: [], fp: null };
+  zoomBtn.addEventListener("click", () => toggleZoom(tab));
+  dropBtn.addEventListener("click", () => removePane(tab));
   buildFilesPanel(tab);
   el.appendChild(tab.fp.el);
   tabs.push(tab);
@@ -2041,7 +2135,7 @@ function createTab(title) {
   if (typeof ResizeObserver !== "undefined") {
     let fitRaf = 0;
     const ro = new ResizeObserver(() => {
-      if (tab !== activeTab && tab !== splitTab) return;
+      if (!shownTabs().includes(tab)) return;
       cancelAnimationFrame(fitRaf);
       fitRaf = requestAnimationFrame(() => {
         if (box.clientWidth > 0 && box.clientHeight > 0) fit.fit();
@@ -2098,27 +2192,35 @@ function removeTab(tab) {
   const i = tabs.indexOf(tab);
   if (i >= 0) tabs.splice(i, 1);
   if (tab.id !== null) tabsById.delete(tab.id);
-  if (splitTab === tab) splitTab = null;
+  const grouped = group.includes(tab);
+  if (grouped) {
+    group = group.filter((t) => t !== tab);
+    if (group.length < 2) group = [];
+    zoomed = false;
+    persistLayout();
+  }
   if (tab._ro) tab._ro.disconnect();
   tab.term.dispose();
   tab.el.remove();
   persistTabs();
   if (activeTab === tab) {
-    activate(tabs[Math.min(i, tabs.length - 1)] || null);
+    activate(group[0] || tabs[Math.min(i, tabs.length - 1)] || null);
   } else {
+    layoutPanes();
+    fitShown();
     renderTabs();
   }
 }
 
 async function closeTab(tab) {
-  if (tab.id !== null && !tab.closed) {
-    if (!(await confirmDialog("Fechar aba", `Encerrar a sessão com "${tab.title}"?`, "Encerrar", true))) return;
+  if (tab.id !== null) {
+    if (!tab.closed && !(await confirmDialog("Fechar aba", `Encerrar a sessão com "${tab.title}"?`, "Encerrar", true))) return;
     try { await invoke(tab.local ? "local_close" : "ssh_close", { id: tab.id }); } catch (_) { /* ja encerrada */ }
   }
   removeTab(tab);
 }
 
-window.addEventListener("resize", () => { if (activeTab) activeTab.fit.fit(); if (splitTab) splitTab.fit.fit(); });
+window.addEventListener("resize", fitShown);
 
 async function setupEvents() {
   await listen("ssh-output", (e) => {
@@ -2178,6 +2280,9 @@ async function setupEvents() {
       return;
     }
     persistTabs();
+    // Libera a conexao e os tuneis: sem aba ativa nao ha como fecha-los depois.
+    if (!tab.local) invoke("ssh_close", { id: e.payload.id }).catch(() => {});
+    tab.tunnels = 0;
     tab.term.write("\r\n\x1b[33m[sessão encerrada — clique em Reconectar ou pressione Enter]\x1b[0m\r\n");
   });
 }
@@ -2187,8 +2292,12 @@ const eventsReady = setupEvents();
 if (isTauri) {
   getCurrentWebview().onDragDropEvent((ev) => {
     if (ev.payload.type !== "drop") return;
-    const tab = activeTab;
+    // Tela dividida: vale o painel onde os arquivos foram soltos (posicao em pixels fisicos).
+    const p = ev.payload.position;
+    const under = p && document.elementFromPoint(p.x / devicePixelRatio, p.y / devicePixelRatio)?.closest(".term");
+    const tab = tabs.find((t) => t.el === under) || activeTab;
     if (!tab || tab.closed || tab.local || tab.id === null || !ev.payload.paths.length) return;
+    if (tab !== activeTab) activate(tab);
     (async () => { // abre o painel se preciso e envia para a pasta atual
       if (!tab.filesOpen) toggleFiles(tab);
       if (!tab.cwd) await loadFiles(tab, null);
@@ -2211,6 +2320,7 @@ function updateStatus() {
   $("st-right").textContent =
     (broadcast ? "\u26A0 BROADCAST ATIVO · " : "") +
     (activeTab ? `${activeTab.title} · ` : "") + `AceSSH${appVersion ? ` v${appVersion}` : ""}`;
+  shell?.render();
 }
 
 // ---------- janelas: Sobre e atalhos ----------
@@ -2233,7 +2343,14 @@ function infoDialog(build) {
   back.appendChild(box);
   document.body.appendChild(back);
   const done = () => { document.removeEventListener("keydown", onKey, true); back.remove(); };
-  const onKey = (e) => { if (e.key === "Escape" || e.key === "Enter") { e.preventDefault(); done(); } };
+  // Enter fica com o elemento focado (botao ou campo); Esc fecha so a janela de cima.
+  const onKey = (e) => {
+    if (e.key !== "Escape") return;
+    const all = document.querySelectorAll(".modal-back");
+    if (all[all.length - 1] !== back) return;
+    e.preventDefault();
+    done();
+  };
   document.addEventListener("keydown", onKey, true);
   close.addEventListener("click", done);
   back.addEventListener("mousedown", (e) => { if (e.target === back) done(); });
@@ -2414,6 +2531,7 @@ function showSidebarTab(which) {
   $("paneSnips").hidden = !snip;
   $("tabHosts").classList.toggle("on", !snip);
   $("tabSnips").classList.toggle("on", snip);
+  shell?.render();
 }
 $("tabHosts").addEventListener("click", () => showSidebarTab("hosts"));
 $("tabSnips").addEventListener("click", () => showSidebarTab("snips"));
@@ -2534,7 +2652,8 @@ $("newSnip").addEventListener("click", async () => {
   if (!r) return;
   try { snippets = await invoke("save_snippet", { snippet: r }); renderSnippets(); } catch (err) { statusNote(String(err)); }
 });
-invoke("list_snippets").then((l) => { snippets = l; renderSnippets(); }).catch(() => renderSnippets());
+// Chamada em boot(), depois de abrir o cofre: antes disso o banco esta bloqueado.
+const loadSnippets = () => invoke("list_snippets").then((l) => { snippets = l; renderSnippets(); }).catch(() => renderSnippets());
 
 // ---------- busca no terminal ----------
 const searchbar = document.createElement("div");
@@ -2701,48 +2820,67 @@ function showTunnels() {
     box.classList.add("modal-wide");
     const h = document.createElement("h3");
     h.textContent = `Túneis de porta — ${tab.title}`;
-    const hint = document.createElement("p");
-    hint.textContent = "Abre uma porta neste computador (127.0.0.1) que leva ao destino, passando pelo servidor.";
-    const list = document.createElement("div");
-    const add = document.createElement("div");
-    add.className = "tun-add";
-    const lp = Object.assign(document.createElement("input"), { placeholder: "Local", type: "number" });
-    const rh = Object.assign(document.createElement("input"), { placeholder: "Destino (ex.: localhost)", value: "localhost" });
-    const rp = Object.assign(document.createElement("input"), { placeholder: "Porta", type: "number" });
-    const go = document.createElement("button");
+    const hint = el("p");
+    const list = el("div");
+    const add = el("div", "tun-add");
+    const kind = el("select");
+    for (const [value, text] of [["local", "Local"], ["remote", "Remoto"], ["dynamic", "SOCKS"]]) kind.appendChild(new Option(text, value));
+    kind.setAttribute("aria-label", "Tipo de túnel");
+    const bind = Object.assign(el("input"), { type: "number", min: 0, max: 65535 });
+    const host = Object.assign(el("input"), { value: "localhost" });
+    const port = Object.assign(el("input"), { type: "number", min: 1, max: 65535, placeholder: "Porta" });
+    const go = el("button", "primary", "Abrir");
     go.type = "button";
-    go.className = "primary";
-    go.textContent = "Abrir";
-    add.append(lp, rh, rp, go);
-    const err = document.createElement("p");
+    add.append(kind, bind, host, port, go);
+    const err = el("p");
     err.style.color = "var(--danger)";
+    const HINTS = {
+      local: "Abre uma porta neste computador (127.0.0.1) que leva ao destino, passando pelo servidor.",
+      remote: "Abre uma porta no servidor (só em localhost) que leva a um destino visto por este computador. Porta 0: o servidor escolhe.",
+      dynamic: "Proxy SOCKS5 em 127.0.0.1: os programas configurados com ele saem para a rede pelo servidor.",
+    };
+    const applyKind = () => {
+      const k = kind.value;
+      hint.textContent = HINTS[k];
+      bind.placeholder = k === "remote" ? "No servidor" : "Porta local";
+      host.hidden = port.hidden = k === "dynamic";
+      host.placeholder = "Destino (ex.: localhost)";
+    };
+    kind.addEventListener("change", applyKind);
+    applyKind();
+    const describe = (t) => t.kind === "dynamic" ? `SOCKS  127.0.0.1:${t.bind_port}`
+      : t.kind === "remote" ? `Remoto  servidor:${t.bind_port} \u2192 ${t.target_host}:${t.target_port}`
+      : `Local  127.0.0.1:${t.bind_port} \u2192 ${t.target_host}:${t.target_port}`;
     const refresh = async () => {
-      list.replaceChildren();
       const items = await invoke("tunnel_list", { id: tab.id });
+      tab.tunnels = items.length;
+      list.replaceChildren();
       if (!items.length) list.textContent = "Nenhum túnel aberto.";
       for (const t of items) {
-        const row = document.createElement("div");
-        row.className = "tun-row";
-        const label = document.createElement("span");
-        label.textContent = `127.0.0.1:${t.local_port} \u2192 ${t.remote_host}:${t.remote_port}`;
-        const stop = document.createElement("button");
+        const row = el("div", "tun-row");
+        const stop = el("button", "", "Encerrar");
         stop.type = "button";
-        stop.textContent = "Fechar";
-        stop.addEventListener("click", async () => { await invoke("tunnel_stop", { id: tab.id, tunnelId: t.id }); refresh(); });
-        row.append(label, stop);
+        stop.addEventListener("click", async () => {
+          stop.disabled = true;
+          try { await invoke("tunnel_stop", { id: tab.id, tunnelId: t.id }); await refresh(); }
+          catch (e) { err.textContent = String(e); }
+        });
+        row.append(el("span", "", describe(t)), stop);
         list.appendChild(row);
       }
     };
     go.addEventListener("click", async () => {
       err.textContent = "";
+      go.disabled = true;
       try {
-        await invoke("tunnel_start", { id: tab.id, localPort: Number(lp.value), remoteHost: rh.value, remotePort: Number(rp.value) });
-        lp.value = ""; rp.value = "";
-        refresh();
+        await invoke("tunnel_start", { id: tab.id, kind: kind.value, bindPort: Number(bind.value), targetHost: host.value, targetPort: Number(port.value) });
+        bind.value = ""; port.value = "";
+        await refresh();
       } catch (e) { err.textContent = String(e); }
+      go.disabled = false;
     });
     box.append(h, hint, list, add, err);
-    refresh();
+    refresh().catch((e) => { err.textContent = String(e); });
   });
 }
 
@@ -2806,21 +2944,6 @@ function homeNote(text, isErr) {
   n.hidden = !text;
   if (text && !isErr) noteTimer = setTimeout(() => { n.hidden = true; }, 8000);
 }
-
-const TIPS = [
-  "Arraste arquivos ou pastas do Windows para a aba: eles vão para a pasta atual do SFTP.",
-  "Clique no nome de um arquivo no painel SFTP para abrir e editar direto no servidor.",
-  "Ctrl+Shift+K busca texto na saída do terminal.",
-  "Deixe a senha e a chave vazias para tentar o ssh-agent automaticamente.",
-  "Use o campo \"Via servidor intermediário\" para chegar a servidores atrás de um bastion.",
-  "Snippets guardam comandos que você repete. Marque \"Executar ao clicar\" para enviar com Enter.",
-  "Em Exibir, divida a tela para ver duas sessões lado a lado.",
-  "Exporte sua lista em Arquivo → Exportar servidores para levar a outra máquina (sem senhas).",
-  "O botão direito no terminal copia a seleção ou, sem seleção, cola.",
-  "Se a conexão cair, o AceSSH reconecta sozinho; desligue em Exibir se preferir.",
-  "Clique na estrela de um servidor para fixá-lo no topo da tela inicial.",
-];
-let tipIndex = Math.floor(Math.random() * TIPS.length);
 
 function el(tag, cls, text) {
   const e = document.createElement(tag);
@@ -2909,7 +3032,7 @@ function renderTelemetryContent(container, tab, isHome) {
   titleWrap.append(
     el("span", "state" + (tab.monPaused ? " wait" : "")),
     el("h3", "", `Sessão Ativa — ${tab.title}`),
-    el("span", "telem-sub", m ? `(${m.os_name} · Uptime ${m.uptime})` : "(coletando métricas…)")
+    el("span", "telem-sub", m ? `(${m.os_name} · Ligado há ${m.uptime})` : "(coletando métricas…)")
   );
   const actions = el("div", "telem-actions");
   if (isHome) {
@@ -3020,6 +3143,7 @@ function renderTelemetryCard() {
 async function pollTabMetrics(tab) {
   if (!tab || tab.id === null || tab.closed || tab.local || tab.ftp || tab.monPaused || tab._polling) return;
   tab._polling = true;
+  tab.polledAt = Date.now();
   try {
     const m = await invoke("ssh_metrics", { id: tab.id });
     tab.metrics = m;
@@ -3031,6 +3155,7 @@ async function pollTabMetrics(tab) {
     }
     if (!activeTab) renderTelemetryCard();
     if (tab.monOpen) renderTelemetryContent(tab.monEl, tab, false);
+    if (tab === activeTab) shell?.tick();
   } catch (e) {
     tab.monErr = String(e);
   } finally {
@@ -3050,69 +3175,85 @@ function toggleMonitor(tab) {
   requestAnimationFrame(() => tab.fit.fit());
 }
 
-function renderStats() {
-  const box = $("stats");
-  box.replaceChildren();
-  const ssh = tabs.filter((t) => !t.local && !t.closed).length;
-  const local = tabs.filter((t) => t.local && !t.closed).length;
-  const jobs = tabs.flatMap((t) => t.queue);
-  const running = jobs.filter((j) => j.state === "running" || j.state === "queued");
-  const failed = jobs.filter((j) => j.state === "error").length;
-  const groups = new Set(hosts.map((h) => (h.group || "").trim()).filter(Boolean)).size;
-  const cur = jobs.find((j) => j.state === "running");
-  const tiles = [
-    ["Servidores salvos", hosts.length, `${pl(groups, "grupo", "grupos")} · ${pl(hosts.filter((h) => favorites.has(h.name)).length, "favorito", "favoritos")}`, false, () => { srvFilter = "all"; $("homeSearch").focus(); renderHome(); }],
-    ["Sessões abertas", ssh, (local ? `${pl(local, "terminal local", "terminais locais")} · ` : "") + `reconexão ${autoReconnect ? "ligada" : "desligada"}`, ssh > 0, () => { const t = tabs.find((x) => !x.closed); if (t) activate(t); else newConnection(); }],
-    ["Transferências", running.length,
-      cur ? `${cur.name}${cur.total ? ` · ${Math.floor((cur.done / cur.total) * 100)}%` : ""}` : failed ? pl(failed, "com erro", "com erro") : "nenhuma em andamento", running.length > 0, () => openTransfersModal(null)],
-    ["Snippets", snippets.length, "comandos salvos", false, () => $("tabSnips").click()],
-  ];
-  for (const [k, v, s, on, onClick] of tiles) {
-    const t = el("div", "stat" + (on ? " on" : ""));
-    t.append(el("div", "k", k), el("div", "v", String(v)), el("div", "s", s));
-    t.title = s;
-    t.addEventListener("click", onClick);
-    box.appendChild(t);
-  }
-}
-
 function serverCard(h, live, last) {
-  const card = el("div", "srv" + (h.name === selected && formOpen ? " sel" : ""));
+  const card = el("div", "srv compact" + (h.name === selected && formOpen ? " sel" : ""));
   const info = el("div", "li-info");
-  info.append(el("div", "li-name", h.name), el("small", "", `${h.user}@${h.host}:${h.port}`));
+  const sub = el("div", "sub");
+  sub.appendChild(el("small", "", `${h.user}@${h.host}${h.port === 22 ? "" : `:${h.port}`}`));
+  const ping = pingMap.get(pingKey(h));
+  if (ping) sub.appendChild(el("span", "badge " + (ping.online ? "ping" : "off"), ping.online ? `${ping.latency_ms}ms` : "offline"));
+  if (h.protocol === "ftps") sub.appendChild(el("span", "badge", "FTPS"));
+  else if (h.protocol === "ftp") { const b = el("span", "badge warn", "FTP"); b.title = "Sem criptografia"; sub.appendChild(b); }
+  info.append(el("div", "li-name", h.name), sub);
   const fav = favorites.has(h.name);
   const star = el("button", "star" + (fav ? " on" : ""), fav ? "★" : "☆");
   star.type = "button";
   star.title = fav ? "Remover dos favoritos" : "Fixar nos favoritos";
   star.addEventListener("click", (e) => { e.stopPropagation(); toggleFavorite(h.name); });
-  const meta = el("div", "meta");
-  const ping = pingMap.get(pingKey(h));
-  if (live) meta.appendChild(el("span", "badge live", "conectado"));
-  if (ping) meta.appendChild(el("span", "badge " + (ping.online ? "ping" : "off"), ping.online ? `${ping.latency_ms}ms` : "offline"));
-  if (h.protocol === "ftps") meta.appendChild(el("span", "badge", "FTPS"));
-  else if (h.protocol === "ftp") { const b = el("span", "badge warn", "FTP"); b.title = "Sem criptografia"; meta.appendChild(b); }
-  else meta.appendChild(el("span", "badge", "SSH"));
-  if (h.jump) meta.appendChild(el("span", "badge", `via ${h.jump}`));
-  if (h.key_path) { const b = el("span", "badge", "chave"); b.title = h.key_path; meta.appendChild(b); }
-  if (last) meta.appendChild(el("span", "when", ago(last)));
-  const acts = el("span", "meta-actions");
-  if (!isFtp(h)) {
-    const sftpBtn = el("button", "go-sftp", "SFTP");
-    sftpBtn.type = "button";
-    sftpBtn.title = "Conectar e abrir painel de arquivos SFTP";
-    sftpBtn.addEventListener("click", (e) => { e.stopPropagation(); connectHost(h, true); });
-    acts.appendChild(sftpBtn);
-  }
-  const go = el("button", "go", "Conectar");
-  go.type = "button";
-  go.addEventListener("click", (e) => { e.stopPropagation(); connectHost(h, false); });
-  acts.appendChild(go);
-  meta.appendChild(acts);
-  card.append(avatarFor(h.name, live, h.group, h.icon), info, star, meta);
-  card.title = `${h.name} — clique para editar, duplo clique para conectar`;
+  const action = (cls, glyph, label, run) => {
+    const b = el("button", `ibtn ${cls}`, glyph);
+    b.type = "button";
+    b.title = label;
+    b.setAttribute("aria-label", `${label}: ${h.name}`);
+    b.addEventListener("click", (e) => { e.stopPropagation(); run(b); });
+    b.addEventListener("dblclick", (e) => e.stopPropagation());
+    return b;
+  };
+  const go = action("go", "▶", "Conectar", () => connectHost(h, false));
+  const more = action("more", "⋯", "Mais ações", (anchor) => popMenu(anchor, [
+    { label: "Editar", run: () => selectHost(h) },
+    ...(isFtp(h) ? [] : [{ label: "Conectar e abrir arquivos (SFTP)", run: () => connectHost(h, true) }]),
+    { label: "Excluir…", danger: true, run: async () => { await selectHost(h); $("delete").click(); } },
+  ]));
+  card.append(avatarFor(h.name, live, h.group, h.icon), info, star, go, more);
+  const where = [h.jump ? `via ${h.jump}` : "", h.key_path ? "com chave" : "", last ? ago(last) : ""].filter(Boolean).join(" · ");
+  card.title = `${h.name}${where ? ` (${where})` : ""}: clique para editar, duplo clique para conectar`;
   card.addEventListener("click", () => selectHost(h));
   card.addEventListener("dblclick", () => connectHost(h, false));
   return card;
+}
+
+// ---------- grupos da tela inicial ----------
+let groupFilter = null; // nome do grupo mostrado sozinho
+
+async function openGroup(name, items) {
+  const many = items.length === 1 ? "1 sessão" : `${items.length} sessões`;
+  if (!(await confirmDialog("Abrir o grupo", `Abrir ${many} do grupo "${name}"?`, "Abrir"))) return;
+  const failed = [];
+  for (const h of items) {
+    if (!(await openConnection(h, (await vaultGet(h)) || null))) failed.push(h.name);
+  }
+  if (failed.length) {
+    activate(null);
+    homeNote(`Não abriram (confira a senha ou a chave): ${failed.join(", ")}`, true);
+  }
+}
+
+async function renameGroup(name, items) {
+  const next = await inputDialog("Renomear grupo", `Novo nome para "${name}". Deixe vazio para tirar os servidores do grupo.`, { okText: "Salvar" });
+  if (next === null) return;
+  const group = next.trim().slice(0, 60) || null;
+  try {
+    for (const h of items) hosts = await invoke("save_host", { host: { ...h, group } });
+    if (groupFilter === name) groupFilter = group;
+  } catch (e) { homeNote(String(e), true); }
+  renderList();
+  renderHome();
+}
+
+// ---------- conexao rapida ----------
+// Preenche o formulario e deixa o cursor na senha: Enter conecta (vazio usa chave ou agente).
+function quickConnect(q) {
+  const saved = hosts.find((h) => !isFtp(h) && h.user === q.user && h.host === q.host && h.port === q.port);
+  if (saved) return connectHost(saved);
+  newConnection();
+  $("host").value = q.host;
+  $("port").value = q.port;
+  $("user").value = q.user;
+  $("homeSearch").value = "";
+  $("quickGo").hidden = true;
+  renderServers();
+  $("password").focus();
 }
 
 function renderSrvFilters() {
@@ -3138,6 +3279,12 @@ function renderSrvFilters() {
   rp.title = "Testar conectividade e latência dos servidores";
   rp.addEventListener("click", () => refreshPings());
   box.appendChild(rp);
+  const sort = el("select", "srv-sort");
+  sort.setAttribute("aria-label", "Ordenar servidores");
+  for (const [value, label] of [["recent", "Recentes primeiro"], ["name", "Por nome"]]) sort.appendChild(Object.assign(el("option", "", label), { value }));
+  sort.value = getPref("srvSort", "recent");
+  sort.addEventListener("change", () => { setPref("srvSort", sort.value); renderServers(); });
+  box.appendChild(sort);
 }
 
 function renderServers() {
@@ -3162,7 +3309,9 @@ function renderServers() {
     return;
   }
   const q = $("homeSearch").value.trim().toLowerCase();
+  const quick = parseQuick($("homeSearch").value);
   const shown = hosts.filter((h) => {
+    if (groupFilter && (h.group || "").trim() !== groupFilter) return false;
     if (q && !`${h.name} ${h.host} ${h.user} ${h.group || ""}`.toLowerCase().includes(q)) return false;
     if (srvFilter === "fav") return favorites.has(h.name);
     if (srvFilter === "online") return !!pingMap.get(pingKey(h))?.online;
@@ -3170,9 +3319,32 @@ function renderServers() {
     if (srvFilter === "ftp") return isFtp(h);
     return true;
   });
+  if (groupFilter) {
+    const chip = el("button", "pill on", `Grupo: ${groupFilter} ×`);
+    chip.type = "button";
+    chip.title = "Voltar a mostrar todos";
+    chip.addEventListener("click", () => { groupFilter = null; renderServers(); });
+    const row = el("div", "srv-group");
+    row.appendChild(chip);
+    chip.style.justifySelf = "start";
+    grid.appendChild(row);
+  }
   if (!shown.length) {
-    grid.appendChild(el("div", "empty-state", `Nenhum servidor encontrado para "${$("homeSearch").value.trim()}".`));
+    const typed = $("homeSearch").value.trim();
+    grid.appendChild(el("div", "empty-state", quick ? `Pressione Enter para conectar a ${quick.user}@${quick.host}:${quick.port}.`
+      : typed ? `Nenhum servidor encontrado para "${typed}".` : "Nenhum servidor neste filtro."));
     return;
+  }
+  if (!q && !groupFilter && srvFilter === "all") {
+    const groups = new Map();
+    for (const h of hosts) {
+      const g = (h.group || "").trim();
+      if (g) groups.set(g, [...(groups.get(g) || []), h]);
+    }
+    if (groups.size) {
+      const sorted = [...groups].sort(([x], [y]) => x.localeCompare(y, "pt-BR", { sensitivity: "base" }));
+      grid.appendChild(groupCards(sorted, { select: (name) => { groupFilter = name; renderServers(); }, openAll: openGroup, rename: renameGroup }));
+    }
   }
   const live = liveNames();
   const last = Object.fromEntries(recents.map((r) => [r.name, r.ts]));
@@ -3188,13 +3360,17 @@ function renderServers() {
   }
   const names = [...byGroup.keys()].sort((x, y) =>
     x === "" ? 1 : y === "" ? -1 : x.localeCompare(y, "pt-BR", { sensitivity: "base" }));
-  for (const g of names) sections.push([g || (names.length === 1 && !favs.length ? "Todos" : "Sem grupo"), byGroup.get(g)]);
+  // Os grupos tem cartoes proprios: abaixo vem uma lista so, sem repetir os titulos.
+  const others = names.flatMap((g) => byGroup.get(g));
+  if (others.length) sections.push([groupFilter || "Servidores salvos", others]);
   for (const [title, items] of sections) {
     const sec = el("div", "srv-group");
     const h4 = el("h4", "", title);
     h4.appendChild(el("span", "n", String(items.length)));
     const cards = el("div", "srv-cards");
-    items.sort((a, b) => (live.has(b.name) - live.has(a.name)) || (last[b.name] || 0) - (last[a.name] || 0) || a.name.localeCompare(b.name, "pt-BR"));
+    const byName = (a, b) => a.name.localeCompare(b.name, "pt-BR", { sensitivity: "base" });
+    items.sort(getPref("srvSort", "recent") === "name" ? byName
+      : (a, b) => (live.has(b.name) - live.has(a.name)) || (last[b.name] || 0) - (last[a.name] || 0) || byName(a, b));
     for (const h of items) cards.appendChild(serverCard(h, live.has(h.name), last[h.name]));
     sec.append(h4, cards);
     grid.appendChild(sec);
@@ -3264,43 +3440,49 @@ function renderRecent() {
 function renderHome() {
   if (!homeReady) return;
   $("heroSub").textContent = `${appVersion ? `v${appVersion} · ` : ""}Acesso a servidores por terminal, SFTP e FTP/FTPS`;
-  renderStats();
   renderSrvFilters();
   renderServers();
   renderTelemetryCard();
   renderLive();
   renderRecent();
-  const keys = $("homeKeys");
-  keys.replaceChildren();
-  for (const [k, d] of SHORTCUTS.slice(0, 4)) keys.append(el("kbd", "", k), el("span", "", d));
-  $("tip").textContent = TIPS[tipIndex];
 }
-$("homeSearch").addEventListener("input", renderServers);
-$("homeSearch").addEventListener("keydown", (e) => { // Enter conecta se sobrar um servidor so
+$("homeSearch").addEventListener("input", () => {
+  $("quickGo").hidden = !parseQuick($("homeSearch").value);
+  renderServers();
+});
+$("homeSearch").addEventListener("keydown", (e) => { // Enter: ssh usuario@host, ou o unico servidor que sobrar
   if (e.key !== "Enter") return;
+  e.preventDefault();
+  const quick = parseQuick(e.target.value);
+  if (quick) return quickConnect(quick);
   const q = e.target.value.trim().toLowerCase();
   const m = hosts.filter((h) => `${h.name} ${h.host} ${h.user} ${h.group || ""}`.toLowerCase().includes(q));
   if (q && m.length === 1) connectHost(m[0]);
 });
+$("quickGo").addEventListener("click", () => { const q = parseQuick($("homeSearch").value); if (q) quickConnect(q); });
 $("clearRecent").addEventListener("click", async () => {
   if (!(await confirmDialog("Limpar recentes", "Remover todas as conexões recentes da tela inicial? Os servidores salvos não são afetados.", "Limpar"))) return;
   try { await invoke("recents_clear"); recents = []; } catch (e) { statusNote(String(e)); }
   renderHome();
 });
-$("nextTip").addEventListener("click", () => { tipIndex = (tipIndex + 1) % TIPS.length; $("tip").textContent = TIPS[tipIndex]; });
 $("homeImport").addEventListener("click", () => $("file").click());
 if (isTauri) $("homeLocal").addEventListener("click", () => openLocal("powershell", "PowerShell"));
 else $("homeLocal").style.display = "none"; // terminal local so no desktop
-setInterval(() => { // troca a dica e atualiza "ha X min" enquanto a tela inicial esta visivel
-  if (!activeTab) { tipIndex = (tipIndex + 1) % TIPS.length; renderHome(); refreshPings(); }
+setInterval(() => { // atualiza "ha X min" enquanto a tela inicial esta visivel
+  if (!activeTab && !document.querySelector(".popmenu")) { renderHome(); refreshPings(); }
 }, 30000);
 setInterval(() => {
   const sshTabs = tabs.filter((t) => t.id !== null && !t.closed && !t.local && !t.ftp && !t.monPaused);
+  shell?.tick();
   if (!sshTabs.length) return;
   if (!activeTab) {
     for (const t of sshTabs) pollTabMetrics(t);
-  } else if (activeTab.monOpen) {
-    pollTabMetrics(activeTab);
+  } else {
+    // Paineis visiveis com monitor aberto; a aba ativa tambem, mais espacada, para o rodape.
+    for (const t of sshTabs) {
+      if (!shownTabs().includes(t) || (!t.monOpen && t !== activeTab)) continue;
+      if (Date.now() - (t.polledAt || 0) >= (t.monOpen ? 0 : 10000)) pollTabMetrics(t);
+    }
   }
 }, 2500);
 
@@ -3308,13 +3490,13 @@ setInterval(() => {
 // Em janelas estreitas a barra lateral comeca recolhida (o menu Exibir a abre).
 const narrowMq = window.matchMedia("(max-width: 820px)");
 const applyNarrow = () => {
-  document.body.classList.toggle("no-sidebar", narrowMq.matches);
+  document.body.classList.add("no-sidebar"); // o menu lateral ja navega; a lista abre por Ctrl+Shift+B
   requestAnimationFrame(() => { if (activeTab) activeTab.fit.fit(); });
 };
 narrowMq.addEventListener("change", applyNarrow);
 applyNarrow();
 
-function toggleSidebar() { document.body.classList.toggle("no-sidebar"); requestAnimationFrame(() => activeTab && activeTab.fit.fit()); }
+function toggleSidebar() { document.body.classList.toggle("no-sidebar"); shell?.render(); requestAnimationFrame(() => activeTab && activeTab.fit.fit()); }
 function toggleActiveFiles() { if (activeTab && !activeTab.closed && !activeTab.local && !activeTab.ftp) toggleFiles(activeTab); }
 function zoomTerm(delta) {
   termFont = delta === 0 ? 14 : Math.min(28, Math.max(9, termFont + delta));
@@ -3325,6 +3507,7 @@ function zoomTerm(delta) {
 
 const SHORTCUTS = [
   ["Ctrl+Shift+N", "Nova conexão"],
+  ["Ctrl+Shift+P", "Ir para ou executar (paleta)"],
   ["Ctrl+Shift+F", "Mostrar/ocultar painel de arquivos"],
   ["Ctrl+Shift+B", "Mostrar/ocultar barra lateral"],
   ["Ctrl+Shift+K", "Buscar no terminal"],
@@ -3350,10 +3533,12 @@ const MENUS = [
     ] : []),
   ] },
   { label: "Exibir", items: [
+    { label: "Ir para ou executar…", hint: "Ctrl+Shift+P", run: () => shell.openPalette() },
     { label: "Barra lateral", hint: "Ctrl+Shift+B", run: toggleSidebar },
     { label: "Painel de arquivos (SFTP)", hint: "Ctrl+Shift+F", run: toggleActiveFiles },
     { label: "Buscar no terminal", hint: "Ctrl+Shift+K", run: openSearch },
-    { label: "Dividir a tela (duas sessões)", run: toggleSplit },
+    { label: "Adicionar painel (até quatro sessões)", run: addPane },
+    { label: "Voltar a um painel só", run: unsplit },
     { label: "Enviar para todas as abas (broadcast)", run: toggleBroadcast },
     { label: "Ligar/desligar reconexão automática", run: toggleAutoReconnect },
     { label: "Inatividade", items: [
@@ -3363,6 +3548,7 @@ const MENUS = [
       { label: "1 hora", checked: () => idleMinutes === 60, run: () => setIdleTimeout(60) },
     ] },
     { label: "Servidores conhecidos…", run: showKnownHosts },
+    ...(isTauri ? [{ label: "Senha mestra…", run: configureMaster }] : []),
     ...(isTauri ? [{ label: "Túneis de porta…", run: showTunnels }, { label: "Registrar sessão em arquivo (liga/desliga)", run: toggleLog }] : []),
     "-",
     { label: "Tema", items: Object.entries(THEMES).map(([key, t]) => ({
@@ -3376,6 +3562,7 @@ const MENUS = [
   ] },
   { label: "Ajuda", items: [
     { label: "Atalhos de teclado", run: showShortcuts },
+    ...(isTauri ? [{ label: "Verificar atualizações…", run: () => checkUpdate(false) }] : []),
     { label: "Sobre o AceSSH", run: showAbout },
   ] },
 ];
@@ -3517,17 +3704,77 @@ function buildWindowControls(bar, brand) {
 }
 buildMenubar();
 
+// Tudo o que a paleta sabe abrir ou executar, montado na hora em que ela abre.
+function paletteCommands() {
+  const out = [];
+  for (const t of tabs) out.push({ kind: "Sessão", label: t.title, detail: t.closed ? "encerrada" : "aberta", run: () => activate(t) });
+  for (const h of hosts) out.push({ kind: "Servidor", label: h.name, detail: `${h.user}@${h.host}`, run: () => connectHost(h) });
+  if (activeTab && !activeTab.closed && !activeTab.ftp) {
+    for (const s of snippets) out.push({ kind: "Snippet", label: s.name, detail: s.command.split("\n")[0], run: () => runSnippet(s) });
+  }
+  const walk = (items, prefix) => {
+    for (const it of items) {
+      if (it === "-") continue;
+      if (it.items) walk(it.items, `${prefix}${it.label}: `);
+      else if (it.label !== "Ir para ou executar…") out.push({ kind: "Ação", label: prefix + it.label, detail: it.hint, run: it.run });
+    }
+  };
+  for (const m of MENUS) walk(m.items, "");
+  return out;
+}
+
+function buildPaletteButton() {
+  const b = el("button");
+  b.id = "palbtn";
+  b.type = "button";
+  b.append(el("span", "", "Ir para ou executar…"), el("span", "", "Ctrl+Shift+P"));
+  b.addEventListener("click", (e) => { e.stopPropagation(); shell.openPalette(); });
+  const bar = $("menubar");
+  bar.insertBefore(b, bar.querySelector(".winctl"));
+}
+buildPaletteButton();
+
+shell = initShell({
+  isTauri,
+  activeTab: () => activeTab,
+  activate,
+  sidebarPane: () => ($("paneSnips").hidden ? "hosts" : "snips"),
+  showSidebarTab,
+  toggleSidebar,
+  toggleActiveFiles,
+  toggleMonitor,
+  addPane,
+  unsplit,
+  isSplit: () => grouped(),
+  sessionCount: () => tabs.filter((t) => !t.closed).length,
+  showSessions: () => { const t = activeTab || group[0] || tabs[tabs.length - 1]; if (t) activate(t); },
+  toggleBroadcast,
+  isBroadcast: () => broadcast,
+  openSearch,
+  toggleLog,
+  showTunnels,
+  showKnownHosts,
+  showShortcuts,
+  openTransfers: () => openTransfersModal(null),
+  pendingTransfers: () => tabs.flatMap((t) => t.queue).filter((j) => j.state === "running" || j.state === "queued").length,
+  reconnect: manualReconnectTab,
+  humanSize,
+  commands: paletteCommands,
+});
+
 window.addEventListener("keydown", (e) => {
-  if (!(e.ctrlKey && e.shiftKey)) return;
+  if (!(e.ctrlKey && e.shiftKey) || document.querySelector(".modal-back")) return;
   const k = e.key.toLowerCase();
-  const action = { n: newConnection, f: toggleActiveFiles, b: toggleSidebar, k: openSearch }[k];
+  const action = { n: newConnection, f: toggleActiveFiles, b: toggleSidebar, k: openSearch, p: () => shell.openPalette() }[k];
   if (action) { e.preventDefault(); e.stopPropagation(); action(); }
 }, true);
 
 invoke("app_info").then((v) => { appVersion = v; updateStatus(); renderHome(); }).catch(() => {});
 
 // ---------- abas persistentes (so a lista de servidores, nunca senhas) ----------
+let restoring = false; // durante a restauracao a lista salva nao e regravada
 function persistTabs() {
+  if (restoring) return;
   const open = tabs.filter((t) => !t.local && (!t.closed || t.reconnecting)).map((t) => t.host);
   setPref("tabs", JSON.stringify(open));
 }
@@ -3584,7 +3831,9 @@ async function manualReconnectTab(tab) {
   renderTabs();
   if (!tab.ftp) tab.term.write("\r\n\x1b[36m[reconectando…]\x1b[0m");
   try {
+    if (tab.id !== null) { tabsById.delete(tab.id); await invoke("ssh_close", { id: tab.id }).catch(() => {}); }
     const id = await invoke("ssh_connect", { args: await connectArgs(tab) });
+    if (!tabs.includes(tab)) { invoke("ssh_close", { id }).catch(() => {}); return; }
     tab.id = id;
     tabsById.set(id, tab);
     tab.closed = false;
@@ -3612,6 +3861,7 @@ setInterval(() => {
   for (const tab of tabs) {
     if (tab.id === null || tab.closed || tab.local || tab.reconnecting) continue;
     if (tab.queue.some((j) => j.state === "running" || j.state === "queued")) continue;
+    if (tab.tunnels) continue; // tunel aberto: a sessao esta em uso
     if (now - tab.lastActivity < limit) continue;
     const oldId = tab.id;
     tab.idleClosed = true;
@@ -3637,6 +3887,7 @@ async function reconnectTab(tab, oldId) {
     if (!tabs.includes(tab)) return;
     try {
       const id = await invoke("ssh_connect", { args: await connectArgs(tab) });
+      if (!tabs.includes(tab)) { invoke("ssh_close", { id }).catch(() => {}); return; }
       tab.id = id;
       tabsById.set(id, tab);
       tab.closed = false;
@@ -3682,10 +3933,12 @@ async function openConnection(h, password) {
   if (isFtp(h)) { makeFtpTab(tab); renderTabs(); }
   try {
     const id = await invoke("ssh_connect", { args: await connectArgs(tab) });
+    if (!tabs.includes(tab)) { invoke("ssh_close", { id }).catch(() => {}); return false; } // aba fechada no meio
     tab.id = id;
     tabsById.set(id, tab);
     for (const chunk of pending.get(id) || []) tab.term.write(chunk);
     pending.delete(id);
+    renderTabs(); // a barra da sessao depende do id
     if (tab.ftp) loadFiles(tab, null);
     else if (pendingFilesOpen) { pendingFilesOpen = false; toggleFiles(tab); }
     persistTabs();
@@ -3726,11 +3979,23 @@ form.addEventListener("submit", async (ev) => {
 // Ao abrir o app, reconecta as abas que estavam abertas e usam chave (sem senha).
 async function restoreTabs() {
   const saved = parseList(getPref("tabs", "[]"));
+  const layout = parseList(getPref("layout", "[]")); // lido antes de abrir as sessoes
   const needPassword = [];
+  restoring = true;
   for (const h of saved) {
     if (!h || !h.host || !h.user) continue;
     if (h.key_path) await openConnection(h, null);
     else needPassword.push(h.name);
+  }
+  restoring = false;
+  const restored = [];
+  for (const name of layout.slice(0, MAX_PANES)) {
+    const tab = tabs.find((t) => t.host && !t.local && t.host.name === name && !restored.includes(t));
+    if (tab) restored.push(tab);
+  }
+  if (restored.length > 1) {
+    group = restored;
+    activate(group[0]);
   }
   if (needPassword.length) {
     msg(`Reabra manualmente (pedem senha): ${needPassword.join(", ")}`);
@@ -3804,8 +4069,116 @@ function showMigration(rep, browserItems) {
   box.hidden = false;
 }
 
+// ---------- senha mestra (so no desktop) ----------
+// Janela de senhas. `check` roda a operacao; se falhar, o erro aparece e a janela fica.
+function masterDialog(title, message, fields, okText, check, cancelable = true) {
+  return new Promise((resolve) => {
+    const back = el("div", "modal-back");
+    const box = el("form", "modal");
+    const inputs = fields.map((label) => {
+      const wrap = el("label", "field", label);
+      const input = Object.assign(el("input"), { type: "password", autocomplete: "off" });
+      wrap.appendChild(input);
+      return { wrap, input };
+    });
+    const err = el("p");
+    err.style.color = "var(--danger)";
+    const btns = el("div", "modal-btns");
+    const close = (done) => { back.remove(); resolve(done); };
+    if (cancelable) {
+      const no = el("button", "", "Cancelar");
+      no.type = "button";
+      no.addEventListener("click", () => close(false));
+      btns.appendChild(no);
+      box.addEventListener("keydown", (e) => { if (e.key === "Escape") close(false); });
+    }
+    if (!cancelable && isTauri) {
+      const quit = el("button", "", "Sair do AceSSH");
+      quit.type = "button";
+      quit.addEventListener("click", () => getCurrentWindow().close());
+      btns.appendChild(quit);
+    }
+    const ok = el("button", "primary", okText);
+    ok.type = "submit";
+    btns.appendChild(ok);
+    box.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      err.textContent = "";
+      ok.disabled = true;
+      try { await check(inputs.map((i) => i.input.value)); close(true); }
+      catch (e2) { err.textContent = String(e2.message || e2); ok.disabled = false; inputs[0].input.select(); }
+    });
+    box.append(el("h3", "", title), el("p", "", message), ...inputs.map((i) => i.wrap), err, btns);
+    back.appendChild(box);
+    document.body.appendChild(back);
+    inputs[0].input.focus();
+  });
+}
+
+const sameOrThrow = (a, b) => { if (a !== b) throw new Error("As duas senhas não são iguais."); };
+
+async function unlockVault() {
+  const status = await invoke("master_status").catch(() => null);
+  if (!status || status.unlocked) return;
+  await masterDialog("Cofre bloqueado", "Informe a senha mestra para abrir seus servidores.", ["Senha mestra"], "Abrir",
+    ([password]) => invoke("master_unlock", { password }), false);
+}
+
+async function configureMaster() {
+  let status;
+  try { status = await invoke("master_status"); } catch (e) { return statusNote(String(e)); }
+  if (!status.enabled) {
+    const done = await masterDialog("Ativar senha mestra",
+      "O banco com servidores, snippets e impressões digitais passa a ser gravado cifrado, e a senha será pedida a cada abertura.\n\nNão há recuperação: esquecendo a senha, esses dados são perdidos. Exporte seus servidores antes, se quiser uma cópia.",
+      ["Nova senha mestra (mínimo de 8 caracteres)", "Repita a senha"], "Cifrar",
+      async ([a, b]) => { sameOrThrow(a, b); await invoke("master_enable", { password: a }); });
+    if (done) statusNote("Senha mestra ativada.");
+    return;
+  }
+  const changed = await masterDialog("Trocar ou remover a senha mestra",
+    "Para trocar, preencha os três campos. Para remover a proteção, preencha só a senha atual: o banco volta a ser gravado sem cifra.",
+    ["Senha atual", "Nova senha", "Repita a nova senha"], "Aplicar",
+    async ([old, a, b]) => {
+      sameOrThrow(a, b);
+      if (a) return invoke("master_change", { old, password: a });
+      if (!(await confirmDialog("Remover senha mestra", "O banco voltará a ficar sem cifra no disco. Continuar?", "Remover", true, true))) throw new Error("Nada foi alterado.");
+      return invoke("master_disable", { password: old });
+    });
+  if (changed) statusNote("Senha mestra atualizada.");
+}
+
+// ---------- atualizacao (so no desktop) ----------
+// `silent` = verificacao na partida: so aparece se houver versao nova.
+async function checkUpdate(silent = false) {
+  let info;
+  try {
+    info = await invoke("update_check");
+  } catch (e) {
+    if (!silent) infoMessage("Atualização", String(e));
+    return;
+  }
+  if (!info) {
+    if (!silent) infoMessage("Atualização", "Você já está na versão mais recente.");
+    return;
+  }
+  if (silent) return showToast("ok", `AceSSH ${info.version} disponível`, "Clique para atualizar", () => checkUpdate(false));
+  const live = tabs.filter((t) => !t.closed).length;
+  const warn = live ? `\n\n${pl(live, "sessão aberta será encerrada", "sessões abertas serão encerradas")}.` : "";
+  const ok = await confirmDialog(`Atualizar para ${info.version}`,
+    `${info.notes || "Há uma versão nova do AceSSH."}${warn}\n\nO app baixa o instalador, confere a assinatura, instala e reinicia.`, "Atualizar", !!live);
+  if (!ok) return;
+  statusNote("Baixando a atualização…");
+  try { await invoke("update_install"); } catch (e) { infoMessage("Atualização", String(e)); }
+}
+
+function infoMessage(title, message) {
+  infoDialog((box) => box.append(el("h3", "", title), el("p", "", message)));
+}
+
 // Partida: le o banco (preferencias, favoritos, recentes) antes de desenhar.
 async function boot() {
+  if (isTauri) await unlockVault();
+  loadSnippets();
   try { prefs = await invoke("prefs_get"); } catch (e) { prefs = {}; statusNote(`Preferências: ${e}`); }
   const browserItems = await migrateLocalStorage();
   themeName = THEMES[getPref("theme", "padrao")] ? getPref("theme", "padrao") : "padrao";
@@ -3823,5 +4196,6 @@ async function boot() {
   await loadHosts();
   refreshPings();
   await restoreTabs();
+  if (isTauri) checkUpdate(true);
 }
 boot();

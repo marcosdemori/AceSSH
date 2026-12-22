@@ -258,7 +258,7 @@ fn parse_mlsd_fallback(line: &str) -> Option<FileEntry> {
             }
         }
     }
-    Some(FileEntry { name: name.to_string(), is_dir, is_symlink, size, modified })
+    Some(FileEntry { name: name.to_string(), is_dir, is_symlink, size, modified, mode: None })
 }
 
 /// Lista o conteudo de `dir` (MLSD; se o servidor nao tiver, LIST em formato Unix ou DOS).
@@ -285,6 +285,7 @@ async fn list_on(ftp: &mut Stream, dir: &str, mlsd: &mut Option<bool>) -> Result
                             is_symlink: f.is_symlink(),
                             size: f.size() as u64,
                             modified: secs(f.modified()),
+                            mode: None,
                         });
                     } else if let Some(entry) = parse_mlsd_fallback(l) {
                         items.push(entry);
@@ -323,6 +324,7 @@ async fn list_on(ftp: &mut Stream, dir: &str, mlsd: &mut Option<bool>) -> Result
                 is_symlink: f.is_symlink(),
                 size: f.size() as u64,
                 modified: secs(f.modified()),
+                mode: None,
             });
         }
     }
@@ -645,6 +647,25 @@ impl FtpClient {
         .await
     }
 
+    /// `SITE CHMOD`: comum em servidores Unix, mas fora do padrao FTP.
+    pub async fn chmod(&self, path: &str, mode: u32) -> Result<()> {
+        // Quebra de linha no nome viraria outro comando no canal de controle.
+        if mode > 0o7777 || path.contains(['\r', '\n']) {
+            return Err(Error::Ftp("permissões ou caminho inválidos".into()));
+        }
+        let path = path.to_string();
+        self.with_main(move |ftp, _| {
+            let path = path.clone();
+            Box::pin(async move {
+                ftp.site(format!("CHMOD {mode:o} {path}"))
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| friendly("mudar as permissões de", &path, e))
+            })
+        })
+        .await
+    }
+
     // ---------- transferencias (cada uma na sua conexao) ----------
 
     /// Conexao exclusiva para uma transferencia; fecha educadamente ao terminar.
@@ -757,8 +778,11 @@ impl FtpClient {
     ) -> Result<u64> {
         let remote = remote.trim_end_matches('/');
         let name = remote.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("pasta");
-        let local_root = local_parent.join(name);
         let safe = |n: &str| !n.is_empty() && n != "." && n != ".." && !n.contains(['/', '\\', ':', '\0']);
+        if !safe(name) {
+            return Err(Error::Msg(format!("nome de pasta recusado: {name}")));
+        }
+        let local_root = local_parent.join(name);
 
         let mut ftp = self.open().await?;
         let mut mlsd = None;

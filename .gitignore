@@ -12,3 +12,16 @@ data/
 *.ppk
 *.log
 .env
+
+# --- Segredos e ambiente: nunca versionar (exceto .env.example) ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.keystore
+*.jks
+CREDENCIAIS*
+SERVER_CREDENTIALS*

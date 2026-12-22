@@ -19,6 +19,8 @@ pub struct FileEntry {
     pub size: u64,
     /// Segundos desde 1970 (UTC), se o servidor informou.
     pub modified: Option<u64>,
+    /// Permissoes Unix (`0o7777`), se o servidor informou.
+    pub mode: Option<u32>,
 }
 
 /// Conteudo de um arquivo de texto aberto para edicao.
@@ -132,6 +134,7 @@ impl Sftp {
                     .ok()
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .map(|d| d.as_secs()),
+                mode: md.permissions.map(|p| p & 0o7777),
             });
         }
         out.sort_by(|a, b| {
@@ -140,6 +143,19 @@ impl Sftp {
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
         Ok(out)
+    }
+
+    /// Troca as permissoes Unix de `path` (sem descer em pastas).
+    pub async fn chmod(&self, path: &str, mode: u32) -> Result<()> {
+        if mode > 0o7777 {
+            return Err(Error::Sftp("permissões inválidas".into()));
+        }
+        // So `permissions` preenchido: os demais atributos ficam como estao.
+        let attrs = russh_sftp::protocol::FileAttributes { permissions: Some(mode), ..Default::default() };
+        self.inner
+            .set_metadata(path, attrs)
+            .await
+            .map_err(|e| friendly("mudar as permissões de", path, e))
     }
 
     /// Tamanho e data de modificacao (segundos) de `path`.
@@ -323,11 +339,12 @@ impl Sftp {
     ) -> Result<u64> {
         let remote = remote.trim_end_matches('/');
         let name = remote.rsplit('/').next().unwrap_or("pasta");
+        let safe = |n: &str| !n.is_empty() && n != "." && n != ".." && !n.contains(['/', '\\', ':', '\0']);
+        if !safe(name) {
+            return Err(Error::Msg(format!("nome de pasta recusado: {name}")));
+        }
         let local_root = local_parent.join(name);
 
-        let safe = |n: &str| {
-            !n.is_empty() && n != "." && n != ".." && !n.contains(['/', '\\', ':', '\0'])
-        };
         let mut dirs: Vec<String> = Vec::new();
         let mut files: Vec<(String, u64)> = Vec::new();
         let mut stack = vec![String::new()];

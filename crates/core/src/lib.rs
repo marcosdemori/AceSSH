@@ -3,13 +3,17 @@
 
 pub mod engine;
 pub mod files;
+pub mod forward;
 pub mod ftp;
 pub mod hosts;
+pub mod import;
+pub mod local;
 pub mod logsink;
 pub mod sftp;
 pub mod snippets;
 pub mod ssh;
 pub mod store;
+pub mod vault;
 
 /// Como autenticar em um servidor.
 #[derive(Debug, Clone)]

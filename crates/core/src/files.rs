@@ -95,6 +95,10 @@ impl Files {
         both!(self, f => f.remove_recursive(path).await)
     }
 
+    pub async fn chmod(&self, path: &str, mode: u32) -> Result<()> {
+        both!(self, f => f.chmod(path, mode).await)
+    }
+
     pub async fn rename(&self, from: &str, to: &str) -> Result<()> {
         both!(self, f => f.rename(from, to).await)
     }

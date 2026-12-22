@@ -4,6 +4,10 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use acessh_core::forward::ForwardKind;
+use acessh_core::local::LocalListing;
+use acessh_core::store::VaultStatus;
+use tauri_plugin_updater::UpdaterExt;
 use acessh_core::engine::{ConnectArgs, Emit, Engine, ImportSummary, Listing, PingResult, PingTarget, ServerMetrics, TunnelInfo};
 use acessh_core::snippets::Snippet;
 use acessh_core::hosts::SavedHost;
@@ -24,6 +28,48 @@ type Eng<'a> = State<'a, Arc<Engine>>;
 #[tauri::command]
 fn app_info() -> String {
     env!("CARGO_PKG_VERSION").to_string()
+}
+
+// Atualizacao: o plugin so instala arquivos com assinatura que confere com a
+// chave publica de tauri.conf.json (ver RELEASE.md).
+#[derive(serde::Serialize)]
+struct UpdateInfo {
+    version: String,
+    notes: String,
+}
+
+fn updater_configured(app: &tauri::AppHandle) -> bool {
+    app.config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|c| c.get("pubkey"))
+        .and_then(|k| k.as_str())
+        .is_some_and(|k| !k.trim().is_empty())
+}
+
+async fn find_update(app: &tauri::AppHandle) -> Result<Option<tauri_plugin_updater::Update>, String> {
+    if !updater_configured(app) {
+        return Err("a atualização automática não está configurada nesta versão".into());
+    }
+    let updater = app.updater().map_err(|e| e.to_string())?;
+    updater.check().await.map_err(|e| format!("não foi possível verificar: {e}"))
+}
+
+#[tauri::command]
+async fn update_check(app: tauri::AppHandle) -> Result<Option<UpdateInfo>, String> {
+    Ok(find_update(&app).await?.map(|u| UpdateInfo { version: u.version.clone(), notes: u.body.clone().unwrap_or_default() }))
+}
+
+/// Baixa, confere a assinatura e roda o instalador (no Windows o app fecha).
+#[tauri::command]
+async fn update_install(app: tauri::AppHandle) -> Result<(), String> {
+    let update = find_update(&app).await?.ok_or("não há versão nova")?;
+    update
+        .download_and_install(|_, _| {}, || {})
+        .await
+        .map_err(|e| format!("a atualização falhou: {e}"))?;
+    app.restart()
 }
 
 #[tauri::command]
@@ -60,11 +106,12 @@ fn kbd_answer(engine: Eng<'_>, prompt_id: u32, answers: Option<Vec<String>>) {
 async fn tunnel_start(
     engine: Eng<'_>,
     id: u32,
-    local_port: u16,
-    remote_host: String,
-    remote_port: u16,
+    kind: ForwardKind,
+    bind_port: u16,
+    target_host: String,
+    target_port: u16,
 ) -> Result<TunnelInfo, String> {
-    engine.tunnel_start(id, local_port, remote_host, remote_port).await
+    engine.tunnel_start(id, kind, bind_port, target_host, target_port).await
 }
 
 #[tauri::command]
@@ -73,8 +120,9 @@ fn tunnel_list(engine: Eng<'_>, id: u32) -> Vec<TunnelInfo> {
 }
 
 #[tauri::command]
-fn tunnel_stop(engine: Eng<'_>, id: u32, tunnel_id: u32) {
-    engine.tunnel_stop(id, tunnel_id);
+async fn tunnel_stop(engine: Eng<'_>, id: u32, tunnel_id: u32) -> Result<(), String> {
+    engine.tunnel_stop(id, tunnel_id).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -301,6 +349,43 @@ async fn sftp_rename(
 }
 
 #[tauri::command]
+async fn sftp_chmod(engine: Eng<'_>, id: u32, path: String, mode: u32) -> Result<(), String> {
+    engine.sftp_chmod(id, &path, mode).await
+}
+
+/// Lado local do painel duplo. `async` para nao travar a janela em pastas grandes.
+#[tauri::command]
+async fn local_list(path: Option<String>) -> Result<LocalListing, String> {
+    acessh_core::local::list(path.as_deref())
+}
+
+// Senha mestra. `async` porque derivar a chave leva um instante.
+#[tauri::command]
+fn master_status(engine: Eng<'_>) -> VaultStatus {
+    engine.vault_status()
+}
+
+#[tauri::command]
+async fn master_unlock(engine: Eng<'_>, password: String) -> Result<(), String> {
+    engine.vault_unlock(&password)
+}
+
+#[tauri::command]
+async fn master_enable(engine: Eng<'_>, password: String) -> Result<(), String> {
+    engine.vault_enable(&password)
+}
+
+#[tauri::command]
+async fn master_disable(engine: Eng<'_>, password: String) -> Result<(), String> {
+    engine.vault_disable(&password)
+}
+
+#[tauri::command]
+async fn master_change(engine: Eng<'_>, old: String, password: String) -> Result<(), String> {
+    engine.vault_change(&old, &password)
+}
+
+#[tauri::command]
 fn list_hosts(engine: Eng<'_>) -> Result<Vec<SavedHost>, String> {
     engine.list_hosts()
 }
@@ -372,8 +457,8 @@ fn delete_host(engine: Eng<'_>, name: String) -> Result<Vec<SavedHost>, String> 
 }
 
 #[tauri::command]
-fn import_mobaxterm(engine: Eng<'_>, text: String) -> Result<ImportSummary, String> {
-    engine.import_mobaxterm(&text)
+fn import_file(engine: Eng<'_>, text: String) -> Result<ImportSummary, String> {
+    engine.import_file(&text)
 }
 
 // ---------- terminal local (PowerShell, CMD, WSL...) ----------
@@ -525,6 +610,7 @@ fn log_stop(engine: Eng<'_>, locals: State<'_, Locals>, id: u32) {
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Locals::default())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
@@ -547,7 +633,16 @@ fn main() {
             list_hosts,
             save_host,
             delete_host,
-            import_mobaxterm,
+            import_file,
+            sftp_chmod,
+            local_list,
+            master_status,
+            master_unlock,
+            master_enable,
+            master_disable,
+            master_change,
+            update_check,
+            update_install,
             known_hosts_list,
             known_host_forget,
             favorites_list,

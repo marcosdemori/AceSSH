@@ -209,6 +209,7 @@ fn ct_eq(a: &str, b: &str) -> bool {
 #[serde(rename_all = "camelCase", default)]
 struct Args {
     id: u32,
+    mode: u32,
     path: Option<String>,
     dir: String,
     name: String,
@@ -249,7 +250,7 @@ async fn dispatch(app: &App, key: &str, ctx: &Ctx, cmd: &str, raw: Value) -> Res
         "list_hosts" => val(e.list_hosts()?),
         "save_host" => val(e.save_host(a.host.ok_or("host ausente")?)?),
         "delete_host" => val(e.delete_host(&a.name)?),
-        "import_mobaxterm" => val(e.import_mobaxterm(&a.text)?),
+        "import_file" => val(e.import_file(&a.text)?),
         "ssh_connect" => val(e.connect(a.args.ok_or("args ausente")?).await?),
         "host_ping" => val(e.host_ping(a.targets.unwrap_or_default()).await),
         "ssh_metrics" => val(e.ssh_metrics(a.id).await?),
@@ -294,6 +295,7 @@ async fn dispatch(app: &App, key: &str, ctx: &Ctx, cmd: &str, raw: Value) -> Res
         "sftp_mkdir" => val(e.sftp_mkdir(a.id, &a.dir, &a.name).await?),
         "sftp_remove" => val(e.sftp_remove(a.id, &a.path.ok_or("path ausente")?, a.is_dir).await?),
         "sftp_rename" => val(e.sftp_rename(a.id, &a.dir, &a.from, &a.to).await?),
+        "sftp_chmod" => val(e.sftp_chmod(a.id, a.path.as_deref().ok_or("caminho ausente")?, a.mode).await?),
         "download_ticket" => {
             let ticket = uuid::Uuid::new_v4().simple().to_string();
             let mut t = app.tickets.lock().unwrap();

@@ -10,7 +10,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 russh-sftp = "4"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "fs", "sync"] }
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.43.0", features = ["bundled", "serialize"] }
+# Deriva a chave do cofre a partir da senha mestra.
+argon2 = "0.6.0"
 # FTP/FTPS. TLS com rustls + ring (mesmo motivo do russh: sem NASM no Windows).
 suppaftp = { version = "13.1", default-features = false, features = ["tokio-rustls-ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
@@ -18,3 +20,8 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 webpki-roots = "1"
 ring = "0.17"
 jiff = { version = "1", default-features = false, features = ["std"] }
+roxmltree = "0.21.3"
+
+[dev-dependencies]
+# So para gerar a chave do servidor SSH de teste (mesma versao usada pelo russh).
+rand = "0.10"

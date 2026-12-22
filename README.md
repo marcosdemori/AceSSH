@@ -37,14 +37,15 @@
 ## Recursos
 
 **Terminal**
-- Sessões SSH com terminal completo (xterm.js, 256 cores) em **abas**, com divisão de tela em duas sessões.
+- Sessões SSH com terminal completo (xterm.js, 256 cores) em **abas**, com **até quatro painéis** lado a lado; o arranjo volta na próxima abertura (no desktop, para sessões que reconectam sozinhas, com chave).
 - **Terminal local** (PowerShell, Prompt de Comando, WSL) nas mesmas abas — somente no desktop.
 - Copiar e colar (`Ctrl+C` com seleção, `Ctrl+Shift+C/V`, botão direito); colar várias linhas pede confirmação.
 - Busca no terminal, temas (Escuro, Claro, Dracula, Solarized, Gruvbox) e zoom da fonte.
 - **Modo broadcast**: envia a digitação para todas as sessões ativas (com confirmação).
 - **Registro de sessão** em arquivo de texto (sem sequências de cor), no desktop.
 - **Reconexão automática** com keepalive quando a rede cai, **desconexão por inatividade** configurável (`Exibir → Inatividade`) e botão **Reconectar** (ou `Enter`) na aba encerrada.
-- Botão **Início** na barra de abas para voltar à tela inicial sem fechar as sessões abertas.
+- **Menu lateral** com Servidores (tela inicial), Terminais, Snippets, Arquivos, Túneis e Filas; em janelas estreitas ficam só os ícones.
+- Com a tela dividida, cada painel tem cabeçalho para **maximizar** ou tirar da grade (a sessão continua aberta).
 
 **Autenticação**
 - Chave privada (OpenSSH e `.ppk`), **chave protegida por senha**, senha e **ssh-agent**
@@ -56,12 +57,16 @@
 
 **Servidores**
 - Lista com **grupos**, busca, latência (ping) e conexão com duplo clique.
-- Tela inicial com busca por nome, host, usuário ou grupo, filtros (**Todos**, **Favoritos**, **Online**, **SSH**, **FTP/FTPS**), atalho direto **SFTP** nos cards SSH e **Atividade recente** (conexões e transferências).
-- Importa de **exportações do MobaXterm**, de **`~/.ssh/config`** e de um backup JSON do próprio AceSSH.
+- Tela inicial com busca por nome, host, usuário ou grupo, filtros (**Todos**, **Favoritos**, **Online**, **SSH**, **FTP/FTPS**), ordem por recentes ou por nome e **Atividade recente**.
+- **Conexão rápida:** digite `ssh usuario@host` (ou `usuario@host:porta`) na busca; o formulário abre preenchido e **Enter** conecta.
+- **Cartões de grupo** para filtrar, abrir todos de uma vez ou renomear; o menu **⋯** de cada servidor tem editar, abrir com arquivos (SFTP) e excluir.
+- Importa de **MobaXterm**, **`~/.ssh/config`**, **PuTTY** (`.reg`), **SecureCRT** (XML), **mRemoteNG**, **SuperPuTTY**, **CSV**, **`known_hosts`** e do backup JSON do próprio AceSSH. Senhas nunca são lidas.
 - **Snippets**: comandos salvos que você dispara com um clique.
 
 **Arquivos (SFTP)**
 - Painel integrado à sessão: listar, navegar, criar pasta, renomear, excluir (pastas com todo o conteúdo, com confirmação).
+- **Dois painéis** (desktop): arquivos locais de um lado e do servidor do outro, copiando nos dois sentidos.
+- **Permissões** (`chmod`) pelo botão ⚙ de cada item.
 - Envio e download de arquivos e **pastas inteiras**, com **fila**, progresso, **Substituir todos** em envios múltiplos e **cancelamento**.
 - Janela **Transferências** com abas (*Todos*, *Em andamento*, *Sucesso*, *Erro*), erro completo, **Pausar/Retomar fila**, **Cancelar pendentes**, **Tentar de novo** e **toasts** flutuantes com saída automática.
 - **Colunas Nome, Data e Tamanho** com ordenação por clique, **filtro** por nome na pasta atual e painel redimensionável (arraste a borda; duplo clique restaura).
@@ -88,7 +93,11 @@
   No modo web, o teste parte da máquina onde roda o servidor web.
 
 **Rede**
-- **Túneis de porta** locais (`127.0.0.1:porta → destino`) pelo servidor SSH, no desktop.
+- **Túneis de porta** pelo servidor SSH, no desktop: **local** (`127.0.0.1:porta → destino`), **remoto** (porta no servidor → destino na sua rede) e **SOCKS5 dinâmico** (somente `CONNECT`, sem autenticação, só em `127.0.0.1`).
+
+**Proteção e atualização** (desktop)
+- **Senha mestra** opcional (`Exibir → Senha mestra`): o banco passa a ser gravado cifrado.
+- **Atualização** que só instala arquivos com assinatura conferida. Precisa ser configurada por quem publica ([RELEASE.md](RELEASE.md)).
 
 **Web**
 - A mesma interface roda no navegador, com **contas de usuário** (Argon2) ou token único, e **HTTPS** opcional.
@@ -116,11 +125,11 @@ Veja [Desenvolvimento](#desenvolvimento).
    são perguntados em janelas próprias.
 3. **Primeira conexão:** o AceSSH mostra a **impressão digital** do servidor. Confirme com quem administra
    o servidor antes de aceitar. Se ela mudar depois, a conexão é recusada.
-4. **Arquivos:** com a sessão aberta, use **Arquivos (SFTP)** na barra de abas. Clique no nome de um arquivo
+4. **Arquivos:** com a sessão aberta, use **Arquivos** na barra da sessão ou no menu lateral. Clique no nome de um arquivo
    para abrir no editor. Servidores FTP/FTPS abrem direto no painel de arquivos.
-5. **Monitoramento:** numa sessão SSH, clique em **Monitoramento** na barra de abas para ver CPU, memória,
-   rede, discos e processos do servidor. A latência de cada servidor aparece na tela inicial e na barra lateral.
-6. **Grupos e snippets:** preencha o campo *Grupo* ao salvar; use a aba **Snippets** da barra lateral para
+5. **Monitoramento:** numa sessão SSH, clique em **Monitor** na barra da sessão para ver CPU, memória,
+   rede, discos e processos do servidor. A latência de cada servidor aparece na tela inicial e na lista de servidores (`Ctrl+Shift+B`).
+6. **Grupos e snippets:** preencha o campo *Grupo* ao salvar; use **Snippets** no menu lateral para
    comandos repetidos.
 
 ### Servidor na nuvem (ex.: Oracle Cloud, AWS, etc.)
@@ -136,6 +145,7 @@ modernos de SSH que a biblioteca usa.
 | Atalho | Ação |
 | --- | --- |
 | `Ctrl+Shift+N` | Nova conexão |
+| `Ctrl+Shift+P` | Ir para ou executar: servidores, sessões, snippets e ações |
 | `Ctrl+Shift+F` | Mostrar/ocultar painel de arquivos |
 | `Ctrl+Shift+B` | Mostrar/ocultar barra lateral |
 | `Ctrl+Shift+K` | Buscar no terminal |
@@ -187,8 +197,9 @@ cargo run -p acessh-server -- deluser ana
 | `ACESSH_TLS_CERT` / `ACESSH_TLS_KEY` | — | Certificado e chave PEM para HTTPS |
 | `ACESSH_ALLOW_INSECURE_BIND` | — | Permite bind fora de loopback sem TLS (não recomendado) |
 
-No modo web **não existem**: cofre de senhas, túneis de porta, terminal local, registro de sessão em arquivo
-e transferência de pastas inteiras (recursos exclusivos do desktop).
+No modo web **não existem**: cofre de senhas, senha mestra, túneis de porta, terminal local, dois painéis de
+arquivos, registro de sessão em arquivo, atualização automática e transferência de pastas inteiras (recursos
+exclusivos do desktop).
 
 ## Segurança
 
@@ -204,9 +215,12 @@ O que o AceSSH faz:
   links simbólicos não são seguidos ao copiar ou apagar pastas.
 
 O que **não** faz (e você deve considerar):
-- O banco local (`acessh.db`) fica **sem criptografia** no disco (sem senhas, mas com nomes, endereços,
-  usuários e caminhos de chaves). Qualquer programa com acesso à sua pasta de usuário consegue lê-lo.
-- Não há senha mestra nem bloqueio por inatividade do aplicativo.
+- **Sem senha mestra** (o padrão), o banco local (`acessh.db`) fica sem criptografia no disco (sem senhas, mas com
+  nomes, endereços, usuários e caminhos de chaves). No servidor web ele é sempre gravado sem criptografia.
+- A senha mestra protege o arquivo **em disco**. Com o app aberto, os dados estão na memória.
+  Registros de sessão, arquivos exportados e as senhas do Gerenciador de Credenciais ficam fora dessa cifra.
+  Apagar o `acessh.db` antigo não garante que o conteúdo suma fisicamente do disco.
+- O aplicativo não se bloqueia sozinho por inatividade.
 - O modo **broadcast** envia o que você digita a todas as sessões: use com cuidado.
 - O servidor web é pensado para poucos usuários de confiança; não é um serviço multiusuário endurecido.
 - O projeto **não passou por auditoria de segurança**. Para reportar uma vulnerabilidade, abra um aviso privado
@@ -236,21 +250,28 @@ Um arquivo ilegível não é importado nem apagado (o aviso sai no console). O s
 `users.json` e se recusa a iniciar se ele estiver ilegível. Favoritos, recentes e preferências que estavam
 no navegador (`localStorage`) também vão para o banco.
 
-**Backup:** feche o AceSSH e copie o `acessh.db` (no servidor web, pare o serviço e copie a pasta
+### Senha mestra
+
+Ao ativar, o banco inteiro é cifrado em `acessh.vault` (chave derivada com **Argon2id**, cifra **AES-256-GCM**) e o
+`acessh.db` é apagado. A senha é pedida a cada abertura, e só uma janela do AceSSH pode usar o cofre por vez
+(feche as outras antes de ativar, inclusive versões antigas, que não conhecem o cofre). **Não há recuperação de senha.** Remover a senha volta a gravar o `acessh.db`.
+
+**Backup:** feche o AceSSH e copie o `acessh.db` (com senha mestra, o `acessh.vault`) (no servidor web, pare o serviço e copie a pasta
 `ACESSH_DATA`). Para restaurar, coloque a cópia de volta no mesmo lugar com o app fechado.
 
 ## Exportar e importar entre máquinas
 
 - **Exportar:** menu **Arquivo → Exportar servidores…** grava um arquivo JSON **sem senhas**.
 - **Importar:** menu **Arquivo → Importar servidores…** aceita esse JSON, uma exportação do MobaXterm ou um
-  arquivo `~/.ssh/config`. Servidores com o mesmo nome são atualizados.
+  arquivo `~/.ssh/config`. No backup do AceSSH, servidores com o mesmo nome são atualizados; vindos de outros
+  programas, um nome já usado por outro destino ganha " (2)".
 
 O que **não** vai junto e precisa ser refeito na outra máquina:
 - **Senhas** (inclusive as do cofre do Windows): digite novamente.
 - **Chaves privadas:** o arquivo guarda só o **caminho** da chave. Copie a chave para a outra máquina
   (de forma segura) e ajuste o caminho se ele for diferente.
 - **Snippets, favoritos e impressões digitais**: a exportação cobre só os servidores. Para levar tudo,
-  copie o `acessh.db` inteiro (com o app fechado). Sem ele, as impressões digitais serão confirmadas de novo.
+  copie o `acessh.db` (ou `acessh.vault`) inteiro, com o app fechado. Sem ele, as impressões digitais serão confirmadas de novo.
 
 ## Arquitetura
 
@@ -302,29 +323,26 @@ A criptografia do SSH usa o backend `ring` (e não `aws-lc-rs`) para evitar depe
 
 ## Limitações conhecidas
 
-- **Pouco testado em servidores reais**: 2FA, jump host, túneis, ssh-agent, chave com senha, cofre e transferência
-  de pastas foram implementados mas não validados em ambientes variados. Relate o que encontrar.
+- **Pouco testado em servidores reais**: 2FA, jump host, túneis, ssh-agent, chave com senha, cofre, `chmod` por FTP
+  e transferência de pastas foram implementados mas não validados em ambientes variados. Relate o que encontrar.
 - **Servidores antigos** que só aceitam algoritmos legados de SSH podem não conectar.
 - **Sem autenticação por certificados SSH**, X11, Telnet, serial, RDP ou VNC.
-- **Túneis**: apenas encaminhamento local (não há SOCKS dinâmico nem encaminhamento remoto).
+- **Túneis**: o remoto pede ao servidor para escutar só em `localhost`; o que o servidor permite depende dele.
 - **Editor remoto**: texto UTF-8 de até 2 MB, sem colorização de sintaxe; grava o arquivo no lugar, sem backup.
-- **Divisão de tela**: apenas duas sessões lado a lado.
+- **Painéis**: no máximo quatro, em grade fixa.
 - **Monitoramento**: só em servidores Linux; em outros sistemas os valores podem aparecer vazios ou zerados.
   O ping indica se a porta responde, não se o login vai funcionar.
 - **Plataformas**: o desktop foi construído e usado no Windows; macOS e Linux não foram testados
   (o cofre de senhas hoje só existe no Windows).
-- **Formato do MobaXterm**: a importação foi inferida de exemplos reais, sem documentação oficial.
-- Sem atualização automática e instalador sem assinatura digital.
+- **Importadores**: os formatos de outros programas não têm aqui especificação oficial. O do MobaXterm foi inferido de
+  exemplos reais; PuTTY, SecureCRT, mRemoteNG e SuperPuTTY só foram testados com exemplos fictícios.
+  Do `known_hosts` entram apenas chaves `ssh-ed25519` sem nome embaralhado.
+- **Atualização automática** ainda não foi testada de ponta a ponta. O instalador não tem assinatura de código.
 
 ## Roadmap
 
-- Atualização automática e assinatura do instalador
-- Senha mestra e criptografia da lista de servidores
-- Exportação de snippets e tela de gerenciamento de servidores confiáveis
-- SOCKS dinâmico e encaminhamento remoto de portas
-- SFTP com dois painéis (local e remoto) e permissões (`chmod`)
-- Mais testes automatizados (interface e integração com servidores SSH de teste)
-- Validação em macOS e Linux
+Veja [ROADMAP.md](ROADMAP.md). Também na lista: assinatura de código do instalador, exportação de snippets,
+mais testes (interface e integração) e validação em macOS e Linux.
 
 ## Contribuindo
 
@@ -333,9 +351,7 @@ Para mudanças de código, rode `cargo test --workspace` e `cargo check --worksp
 
 ## Licença
 
-A licença ainda **não foi definida**. Até que um arquivo `LICENSE` seja adicionado ao repositório, todos os
-direitos permanecem com o autor. Se pretende abrir o código, escolha uma licença (por exemplo MIT ou
-Apache-2.0) antes de publicar.
+[MIT](LICENSE).
 
 ## Créditos
 

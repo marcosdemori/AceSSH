@@ -12,8 +12,11 @@ use serde::Serialize;
 use russh::keys::agent::client::{AgentClient, AgentStream};
 use russh::keys::agent::AgentIdentity;
 use russh::keys::{load_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
-use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Disconnect};
+use russh::{
+    Channel, ChannelMsg, ChannelOpenFailure, ChannelReadHalf, ChannelWriteHalf, Disconnect,
+};
 
+use crate::forward::{socks_handshake, socks_reply, ForwardKind, RemoteTargets, SOCKS_OK, SOCKS_REFUSED};
 use crate::store::Store;
 use crate::{Auth, HostConfig};
 
@@ -125,6 +128,8 @@ struct Client {
     id: String,
     /// Motivo (texto para o usuario) quando a chave foi recusada.
     outcome: Arc<Mutex<Option<String>>>,
+    /// Para onde levar cada porta aberta no servidor (encaminhamento remoto).
+    remote: RemoteTargets,
 }
 
 /// Confere/registra a impressao digital. `Ok(true)` = confiavel.
@@ -195,11 +200,77 @@ impl client::Handler for Client {
             }
         }
     }
+
+    /// Conexao que chegou numa porta aberta no servidor: leva ao destino local.
+    /// Porta que ninguem pediu e recusada.
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: Channel<client::Msg>,
+        _connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> std::result::Result<(), Self::Error> {
+        let target = self.remote.lock().unwrap().get(&connected_port).map(|(h, p, stop)| (h.clone(), *p, stop.subscribe()));
+        let Some((host, port, mut stopped)) = target else {
+            reply.reject(ChannelOpenFailure::AdministrativelyProhibited).await;
+            return Ok(());
+        };
+        // Conecta fora do handler para nao parar o resto da sessao.
+        tokio::spawn(async move {
+            match tokio::net::TcpStream::connect((host.as_str(), port)).await {
+                Ok(mut sock) => {
+                    reply.accept().await;
+                    let mut stream = channel.into_stream();
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut sock, &mut stream) => {}
+                        _ = stopped.changed() => {} // tunel encerrado
+                    }
+                }
+                Err(_) => reply.reject(ChannelOpenFailure::ConnectFailed).await,
+            }
+        });
+        Ok(())
+    }
 }
+
+/// Um tunel em funcionamento. `stop` fecha a porta.
+pub struct Forwarding {
+    /// Porta que ficou aberta (util quando se pede a porta 0).
+    pub bind_port: u16,
+    stopper: Stopper,
+}
+
+enum Stopper {
+    Listener(tokio::task::JoinHandle<()>),
+    Remote { handle: Arc<Handle<Client>>, targets: RemoteTargets, port: u32 },
+}
+
+impl Forwarding {
+    pub async fn stop(self) {
+        match self.stopper {
+            Stopper::Listener(task) => {
+                task.abort();
+                let _ = task.await; // a porta esta livre quando a tarefa termina
+            }
+            Stopper::Remote { handle, targets, port } => {
+                targets.lock().unwrap().remove(&port);
+                // Conexao ja encerrada: o servidor fecha a porta sozinho.
+                let _ = handle.cancel_tcpip_forward(REMOTE_BIND, port).await;
+            }
+        }
+    }
+}
+
+/// Endereco em que o servidor escuta no encaminhamento remoto: so o proprio servidor.
+const REMOTE_BIND: &str = "localhost";
 
 /// Sessao conectada, ainda sem shell.
 pub struct SshSession {
     handle: Arc<Handle<Client>>,
+    remote: RemoteTargets,
     /// Sessao do servidor intermediario (jump host); precisa continuar viva.
     _jump: Option<Box<SshSession>>,
 }
@@ -451,7 +522,8 @@ impl SshSession {
         });
         let id = format!("{}:{}", host.host, host.port);
         let outcome = Arc::new(Mutex::new(None));
-        let client = Client { policy, id, outcome: outcome.clone() };
+        let remote = RemoteTargets::default();
+        let client = Client { policy, id, outcome: outcome.clone(), remote: remote.clone() };
         let connected = match &jump {
             None => client::connect(config, (host.host.as_str(), host.port), client).await,
             Some(j) => {
@@ -470,35 +542,72 @@ impl SshSession {
         if !authenticate(&mut handle, host, password, &asks).await? {
             return Err(Error::Auth("credenciais recusadas".into()));
         }
-        Ok(Self { handle: Arc::new(handle), _jump: jump.map(Box::new) })
+        Ok(Self { handle: Arc::new(handle), remote, _jump: jump.map(Box::new) })
     }
 
-    /// Encaminhamento local de porta: 127.0.0.1:`local_port` -> `remote_host:remote_port`
-    /// atraves do servidor. A tarefa devolvida encerra o tunel quando abortada.
-    pub async fn start_local_forward(
+    /// Abre um tunel. `bind_port` 0 deixa o sistema (ou o servidor) escolher.
+    /// Local: porta aqui -> `target` visto pelo servidor. Remoto: porta no servidor ->
+    /// `target` visto daqui. Dinamico: proxy SOCKS5 aqui (`target` e ignorado).
+    pub async fn forward(
         &self,
-        local_port: u16,
-        remote_host: String,
-        remote_port: u16,
-    ) -> Result<tokio::task::JoinHandle<()>> {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", local_port))
-            .await
-            .map_err(|e| Error::Msg(format!("não foi possível abrir a porta local {local_port}: {e}")))?;
+        kind: ForwardKind,
+        bind_port: u16,
+        target_host: &str,
+        target_port: u16,
+    ) -> Result<Forwarding> {
+        let target = target_host.to_string();
+        if kind == ForwardKind::Remote {
+            let got = self
+                .handle
+                .tcpip_forward(REMOTE_BIND, bind_port as u32)
+                .await
+                .map_err(|e| Error::Msg(format!("o servidor recusou abrir a porta {bind_port}: {e}")))?;
+            // O servidor so informa a porta quando foi pedida a 0.
+            let port = if bind_port == 0 { got } else { bind_port as u32 };
+            self.remote.lock().unwrap().insert(port, (target, target_port, tokio::sync::watch::channel(()).0));
+            let stopper = Stopper::Remote { handle: self.handle.clone(), targets: self.remote.clone(), port };
+            return Ok(Forwarding { bind_port: port as u16, stopper });
+        }
+
+        let fail = |e: std::io::Error| Error::Msg(format!("não foi possível abrir a porta local {bind_port}: {e}"));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", bind_port)).await.map_err(fail)?;
+        let port = listener.local_addr().map_err(fail)?.port();
         let handle = self.handle.clone();
-        Ok(tokio::spawn(async move {
+        let task = tokio::spawn(async move {
+            // Abortar esta tarefa derruba tambem as conexoes em andamento.
+            let mut open = tokio::task::JoinSet::new();
             while let Ok((mut sock, peer)) = listener.accept().await {
-                let (h, rh) = (handle.clone(), remote_host.clone());
-                tokio::spawn(async move {
-                    if let Ok(ch) = h
-                        .channel_open_direct_tcpip(rh, remote_port as u32, peer.ip().to_string(), peer.port() as u32)
-                        .await
-                    {
-                        let mut stream = ch.into_stream();
-                        let _ = tokio::io::copy_bidirectional(&mut sock, &mut stream).await;
+                while open.try_join_next().is_some() {}
+                let (h, host) = (handle.clone(), target.clone());
+                open.spawn(async move {
+                    let socks = kind == ForwardKind::Dynamic;
+                    let (host, port) = if socks {
+                        match socks_handshake(&mut sock).await {
+                            Ok(t) => t,
+                            Err(_) => return,
+                        }
+                    } else {
+                        (host, target_port)
+                    };
+                    let ch = h
+                        .channel_open_direct_tcpip(host, port as u32, peer.ip().to_string(), peer.port() as u32)
+                        .await;
+                    match ch {
+                        Ok(ch) => {
+                            if socks && socks_reply(&mut sock, SOCKS_OK).await.is_err() {
+                                return;
+                            }
+                            let _ = tokio::io::copy_bidirectional(&mut sock, &mut ch.into_stream()).await;
+                        }
+                        Err(_) if socks => {
+                            let _ = socks_reply(&mut sock, SOCKS_REFUSED).await;
+                        }
+                        Err(_) => {}
                     }
                 });
             }
-        }))
+        });
+        Ok(Forwarding { bind_port: port, stopper: Stopper::Listener(task) })
     }
 
     /// Abre um shell interativo com pty.
