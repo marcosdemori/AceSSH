@@ -11,7 +11,7 @@
   },
   "app": {
     "windows": [
-      { "title": "AceSSH", "width": 1100, "height": 700, "minWidth": 720, "minHeight": 480, "decorations": false, "shadow": true }
+      { "title": "AceSSH", "width": 1100, "height": 700, "minWidth": 720, "minHeight": 480, "decorations": false, "shadow": true, "backgroundColor": "#0f172a" }
     ]
   },
   "plugins": {

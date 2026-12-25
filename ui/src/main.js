@@ -562,7 +562,21 @@ $("file").addEventListener("change", async (ev) => {
 // ---------- abas ----------
 const tabs = [];              // ordem das abas
 const tabsById = new Map();   // id da sessao -> aba
-const pending = new Map();    // id -> saidas que chegaram antes da aba ter id
+const pending = new Map();    // id -> { chunks, ts }: saidas que chegaram antes da aba ter id
+const PENDING_TTL_MS = 60_000;
+const PENDING_MAX_CHUNKS = 2000;
+function flushPending(tab, id) {
+  const entry = pending.get(id);
+  if (!entry) return;
+  pending.delete(id);
+  for (const chunk of entry.chunks) tab.term.write(chunk);
+}
+function prunePending() {
+  const now = Date.now();
+  for (const [id, entry] of pending) {
+    if (now - entry.ts > PENDING_TTL_MS) pending.delete(id);
+  }
+}
 let activeTab = null;         // null = formulario
 let shell = null;             // moldura (trilho, barra da sessao, paleta): ver shell.js
 
@@ -2191,7 +2205,7 @@ function createTab(title) {
 function removeTab(tab) {
   const i = tabs.indexOf(tab);
   if (i >= 0) tabs.splice(i, 1);
-  if (tab.id !== null) tabsById.delete(tab.id);
+  if (tab.id !== null) { tabsById.delete(tab.id); pending.delete(tab.id); }
   const grouped = group.includes(tab);
   if (grouped) {
     group = group.filter((t) => t !== tab);
@@ -2229,8 +2243,12 @@ async function setupEvents() {
     const bytes = decodeB64(data);
     if (tab) tab.term.write(bytes);
     else {
-      if (!pending.has(id)) pending.set(id, []);
-      pending.get(id).push(bytes);
+      let entry = pending.get(id);
+      if (!entry) {
+        entry = { chunks: [], ts: Date.now() };
+        pending.set(id, entry);
+      }
+      if (entry.chunks.length < PENDING_MAX_CHUNKS) entry.chunks.push(bytes);
     }
   });
   // Servidor novo: mostra a impressao digital e pergunta se confia.
@@ -2704,8 +2722,7 @@ async function openLocal(shell, label) {
   try {
     tab.id = await invoke("local_open", { shell, cols: tab.term.cols, rows: tab.term.rows });
     tabsById.set(tab.id, tab);
-    for (const chunk of pending.get(tab.id) || []) tab.term.write(chunk);
-    pending.delete(tab.id);
+    flushPending(tab, tab.id);
     renderTabs();
   } catch (err) {
     removeTab(tab);
@@ -3468,10 +3485,7 @@ $("clearRecent").addEventListener("click", async () => {
 $("homeImport").addEventListener("click", () => $("file").click());
 if (isTauri) $("homeLocal").addEventListener("click", () => openLocal("powershell", "PowerShell"));
 else $("homeLocal").style.display = "none"; // terminal local so no desktop
-setInterval(() => { // atualiza "ha X min" enquanto a tela inicial esta visivel
-  if (!activeTab && !document.querySelector(".popmenu")) { renderHome(); refreshPings(); }
-}, 30000);
-setInterval(() => {
+function pollVisibleMetrics() {
   const sshTabs = tabs.filter((t) => t.id !== null && !t.closed && !t.local && !t.ftp && !t.monPaused);
   shell?.tick();
   if (!sshTabs.length) return;
@@ -3484,7 +3498,20 @@ setInterval(() => {
       if (Date.now() - (t.polledAt || 0) >= (t.monOpen ? 0 : 10000)) pollTabMetrics(t);
     }
   }
+}
+setInterval(() => { // atualiza "ha X min" enquanto a tela inicial esta visivel
+  if (document.hidden) return;
+  if (!activeTab && !document.querySelector(".popmenu")) { renderHome(); refreshPings(); }
+}, 30000);
+setInterval(() => {
+  if (document.hidden) return;
+  pollVisibleMetrics();
 }, 2500);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  if (!activeTab && !document.querySelector(".popmenu")) { renderHome(); refreshPings(); }
+  pollVisibleMetrics();
+});
 
 // ---------- menu e atalhos ----------
 // Em janelas estreitas a barra lateral comeca recolhida (o menu Exibir a abre).
@@ -3831,7 +3858,7 @@ async function manualReconnectTab(tab) {
   renderTabs();
   if (!tab.ftp) tab.term.write("\r\n\x1b[36m[reconectando…]\x1b[0m");
   try {
-    if (tab.id !== null) { tabsById.delete(tab.id); await invoke("ssh_close", { id: tab.id }).catch(() => {}); }
+    if (tab.id !== null) { tabsById.delete(tab.id); pending.delete(tab.id); await invoke("ssh_close", { id: tab.id }).catch(() => {}); }
     const id = await invoke("ssh_connect", { args: await connectArgs(tab) });
     if (!tabs.includes(tab)) { invoke("ssh_close", { id }).catch(() => {}); return; }
     tab.id = id;
@@ -3839,8 +3866,7 @@ async function manualReconnectTab(tab) {
     tab.closed = false;
     tab.reconnecting = false;
     tab.lastActivity = Date.now();
-    for (const chunk of pending.get(id) || []) tab.term.write(chunk);
-    pending.delete(id);
+    flushPending(tab, id);
     if (tab.logPath) invoke("log_start", { id, path: tab.logPath, title: tab.title }).catch(() => { tab.logging = false; });
     if (tab.ftp || tab.filesOpen) { tab.cwd = null; loadFiles(tab, null); }
     else tab.term.write("\r\n\x1b[32m[reconectado]\x1b[0m\r\n");
@@ -3855,6 +3881,7 @@ async function manualReconnectTab(tab) {
 }
 
 setInterval(() => {
+  prunePending();
   if (!idleMinutes) return;
   const limit = idleMinutes * 60_000;
   const now = Date.now();
@@ -3867,6 +3894,7 @@ setInterval(() => {
     tab.idleClosed = true;
     tab.closed = true;
     tabsById.delete(oldId);
+    pending.delete(oldId);
     invoke("ssh_close", { id: oldId }).catch(() => {});
     if (!tab.ftp) tab.term.write(`\r\n\x1b[33m[desconectado por inatividade (${idleMinutes} min) — clique em Reconectar ou pressione Enter]\x1b[0m\r\n`);
     showToast("err", `${tab.title} desconectado`, `Inatividade de ${idleMinutes} min`, () => activate(tab));
@@ -3878,6 +3906,7 @@ setInterval(() => {
 async function reconnectTab(tab, oldId) {
   tab.reconnecting = true;
   tabsById.delete(oldId);
+  pending.delete(oldId);
   invoke("ssh_close", { id: oldId }).catch(() => {});
   const delays = [2, 5, 10, 20, 30];
   for (let i = 0; i < delays.length; i++) {
@@ -3892,8 +3921,7 @@ async function reconnectTab(tab, oldId) {
       tabsById.set(id, tab);
       tab.closed = false;
       tab.reconnecting = false;
-      for (const chunk of pending.get(id) || []) tab.term.write(chunk);
-      pending.delete(id);
+      flushPending(tab, id);
       if (tab.logPath) invoke("log_start", { id, path: tab.logPath, title: tab.title }).catch(() => { tab.logging = false; });
       tab.term.write("\r\n\x1b[32m[reconectado]\x1b[0m\r\n");
       renderTabs();
@@ -3936,8 +3964,7 @@ async function openConnection(h, password) {
     if (!tabs.includes(tab)) { invoke("ssh_close", { id }).catch(() => {}); return false; } // aba fechada no meio
     tab.id = id;
     tabsById.set(id, tab);
-    for (const chunk of pending.get(id) || []) tab.term.write(chunk);
-    pending.delete(id);
+    flushPending(tab, id);
     renderTabs(); // a barra da sessao depende do id
     if (tab.ftp) loadFiles(tab, null);
     else if (pendingFilesOpen) { pendingFilesOpen = false; toggleFiles(tab); }

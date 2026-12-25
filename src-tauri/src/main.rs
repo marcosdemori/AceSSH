@@ -607,6 +607,97 @@ fn log_stop(engine: Eng<'_>, locals: State<'_, Locals>, id: u32) {
     }
 }
 
+#[cfg(windows)]
+fn install_webview_recovery(app: &tauri::AppHandle) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_PROCESS_FAILED_KIND,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+    };
+    use webview2_com::ProcessFailedEventHandler;
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDYES, MB_ICONERROR, MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_YESNO,
+    };
+
+    let Some(win) = app.get_webview_window("main") else {
+        return;
+    };
+    let app_handle = app.clone();
+    let prompting = Arc::new(AtomicBool::new(false));
+    let render_crashes: Arc<Mutex<Vec<Instant>>> = Default::default();
+
+    let _ = win.with_webview(move |platform| unsafe {
+        let Ok(core) = platform.controller().CoreWebView2() else {
+            return;
+        };
+        let prompt_restart = move |handle: tauri::AppHandle, prompting: Arc<AtomicBool>, msg: &'static str| {
+            if prompting.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            std::thread::spawn(move || {
+                let text: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
+                let res = MessageBoxW(
+                    None,
+                    PCWSTR(text.as_ptr()),
+                    w!("AceSSH"),
+                    MB_YESNO | MB_ICONERROR | MB_SETFOREGROUND | MB_SYSTEMMODAL,
+                );
+                if res == IDYES {
+                    handle.restart();
+                } else {
+                    handle.exit(1);
+                }
+            });
+        };
+        let handler = ProcessFailedEventHandler::create(Box::new(move |webview, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+            if args.ProcessFailedKind(&mut kind).is_err() {
+                return Ok(());
+            }
+            match kind {
+                COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED => {
+                    prompt_restart(
+                        app_handle.clone(),
+                        prompting.clone(),
+                        "O processo da interface (WebView2) falhou inesperadamente.\n\nDeseja reiniciar o AceSSH agora?\n(Escolher \"Não\" fecha o aplicativo.)",
+                    );
+                }
+                COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+                | COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED => {
+                    let too_many = {
+                        let mut hist = render_crashes.lock().unwrap();
+                        let now = Instant::now();
+                        hist.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
+                        hist.push(now);
+                        hist.len() > 3
+                    };
+                    if too_many {
+                        prompt_restart(
+                            app_handle.clone(),
+                            prompting.clone(),
+                            "O processo de renderização (WebView2) falhou várias vezes seguidas.\n\nDeseja reiniciar o AceSSH agora?\n(Escolher \"Não\" fecha o aplicativo.)",
+                        );
+                    } else if let Some(wv) = webview {
+                        let _ = wv.Reload();
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }));
+        let mut token: i64 = 0;
+        let _ = core.add_ProcessFailed(&handler, &mut token);
+    });
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -626,6 +717,8 @@ fn main() {
                 }
             });
             app.manage(Engine::new(dir, emit)?);
+            #[cfg(windows)]
+            install_webview_recovery(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
